@@ -1,0 +1,24 @@
+# ─────────────────────────────────────────────────
+# Epi-Flow UI — Docker Compose
+# ─────────────────────────────────────────────────
+
+services:
+  epiflow-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: epiflow-ui
+    ports:
+      - "8501:8501"   # Streamlit UI
+      - "8000:8000"   # FastAPI API
+    volumes:
+      # Persistent data storage (output and reference)
+      - ${HOME}/.epi-flow_data:/data
+      # Mount user's home for input data access (read-only recommended, but read-write for now)
+      - ${HOME}:/host_home
+    environment:
+      - EPI_FLOW_SCRIPT=/app/epi_flow.sh
+      - EPI_FLOW_DATA=/data
+    restart: unless-stopped
+    stdin_open: true
+    tty: true

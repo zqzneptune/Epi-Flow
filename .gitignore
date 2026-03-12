@@ -1,11 +1,52 @@
-# Ignore Mac/Linux system files
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Project Specific
+.epi-flow_data/
+.gemini/
+.agents/
+.agent/
+
+# Logs and system
+*.log
 .DS_Store
 *.swp
 
-# Ignore documentation builds
-docs/build/
+# IDEs
+.idea/
+.vscode/
 
-# Ignore local output directories
+# Legacy/redundant ignore rules
 results/
 tmp/
 logs/
@@ -13,7 +54,4 @@ qc/
 alignments/
 peaks/
 tracks/
-
-# Ignore IDEA/VSCode settings
-.idea/
-.vscode/
+docs/build/
