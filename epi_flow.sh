@@ -266,14 +266,17 @@ ALIGNDIR="${OUTDIR}/alignments"
 PEAKDIR="${OUTDIR}/peaks"
 TRACKDIR="${OUTDIR}/tracks"
 
-
-if [[ -n "${TMPDIR:-}" ]] && [[ -d "${TMPDIR}" ]] && [[ -w "${TMPDIR}" ]]; then
-    WORKDIR="${TMPDIR}/${SAMPLE}_$"
+if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
+    WORKDIR="$(mktemp -d "${TMPDIR}/${SAMPLE}_XXXXXX")"
     log_info "Using system temporary directory: ${TMPDIR}"
 else
     WORKDIR="${OUTDIR}/tmp"
+    mkdir -p "${WORKDIR}"
     log_info "Using local temporary directory"
 fi
+
+
+
 
 mkdir -p "${LOGDIR}" "${QCDIR}" "${ALIGNDIR}" "${PEAKDIR}" "${TRACKDIR}" "${WORKDIR}"
 export TMPDIR="${WORKDIR}"
