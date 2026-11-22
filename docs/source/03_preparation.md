@@ -177,13 +177,39 @@ Blacklist regions are the Achilles' heel of chromatin analysis. They are genomic
 
 **Filtering these regions is not optional; it is essential for high-quality results.**
 
-### Where to get Blacklist Files
-The **ENCODE project** maintains the most widely used set of blacklist files.
-*   **[Download Blacklist Files from Boyle-Lab/Blacklist on GitHub](https://github.com/Boyle-Lab/Blacklist)**
+### Where to get Exclusion Lists
+The [**excluderanges**](https://github.com/dozmorovlab/excluderanges) collection (Ogata et al., *Bioinformatics* 2023) gathers and compares the exclusion lists for each assembly. Recommended sets:
 
-Find the appropriate file for your genome assembly (e.g., `hg38-blacklist.v2.bed`), download it, and provide the path to it using the `-b` flag in Epi-Flow.
+| Assembly | Set | Regions | Source |
+| :--- | :--- | ---: | :--- |
+| GRCh38 / hg38 | `hg38.Kundaje.GRCh38_unified_Excludable` | 910 | [ENCODE ENCFF356LFX](https://www.encodeproject.org/files/ENCFF356LFX/) |
+| mm10 | `mm10.Boyle.mm10-Excludable.v2` | 3,435 | [Boyle-Lab/Blacklist](https://github.com/Boyle-Lab/Blacklist) (`mm10-blacklist.v2.bed.gz`) |
+| CUT&RUN / CUT&Tag, add | `hg38.Nordin.CandRblacklist_hg38`, `mm10.Nordin.CandRblacklist_mm10` | 885, 559 | excluderanges (from CUT&RUN negative controls) |
+
+`-b` takes one or several BED files (plain or gzipped, comma-separated); they are merged. Peaks overlapping any region are removed and the regions are left out of the bigWig track. For CUT&RUN/CUT&Tag pass the general list and the Nordin list together:
+
+```bash
+-b hg38.Kundaje.GRCh38_unified_Excludable.bed.gz,hg38.Nordin.CandRblacklist_hg38.bed
+```
+
+Check that the chromosome names match your index (`chr1` vs `1`).
 
 **What does a blacklist region look like?** In a genome browser, they often appear as extremely sharp, narrow towers of signal that are present across many different experiments, including input controls. By removing them, you ensure your final peak set is enriched for true biological signals.
+
+---
+
+## 4. TSS Annotation (`--tss`, optional, recommended for ATAC-seq)
+
+TSS enrichment is the main quality metric for ATAC-seq (and useful for CUT&RUN/Tag). Epi-Flow needs a BED file of TSS positions (chrom, start, end, name, score, strand) on the same assembly. To make one from a GENCODE GTF:
+
+```bash
+zcat gencode.v44.primary_assembly.annotation.gtf.gz \
+| awk -F'\t' '$3=="transcript" && $9 ~ /transcript_type "(protein_coding|lncRNA)"/ {
+      p = ($7 == "+") ? $4 - 1 : $5 - 1
+      match($9, /gene_name "[^"]+"/); g = substr($9, RSTART + 11, RLENGTH - 12)
+      print $1 "\t" p "\t" p + 1 "\t" g "\t0\t" $7 }' \
+| sort -k1,1 -k2,2n -u > GRCh38.gencode44.tss.bed
+```
 
 ---
 
@@ -191,6 +217,7 @@ Find the appropriate file for your genome assembly (e.g., `hg38-blacklist.v2.bed
 
 Before you run Epi-Flow, make sure you have:
 
-- [ ] **A Bowtie2 Index:** You know the full path to the index prefix (for the `-x` flag).
+- [ ] **A Bowtie2 Index:** You know the full path to the index prefix (for the `-x` flag). Use a primary assembly without alt contigs: alt haplotypes make many reads multi-mapping, and the MAPQ filter then discards them.
 - [ ] **The Effective Genome Size:** You have the correct integer value for your assembly (for the `-g` flag).
-- [ ] **A Blacklist File:** You have downloaded the BED file for your assembly (for the `-b` flag).
+- [ ] **An Exclusion List:** You have the BED file(s) for your assembly (for the `-b` flag).
+- [ ] **A TSS BED** (optional, for `--tss`).

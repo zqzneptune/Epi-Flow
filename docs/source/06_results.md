@@ -9,21 +9,48 @@ First, let's map out the files Epi-Flow has generated for you.
 ```
 <output_dir>/
 ├── alignments/
-│   ├── {sample_name}.clean.bam      # Final, filtered alignments for visualization
-│   └── {sample_name}.clean.bam.bai  # Index for the BAM file
+│   ├── {sample}.clean.bam        # Filtered alignments (duplicates removed or kept, see --dups)
+│   └── {sample}.clean.bam.bai
+├── fragments/                    # paired-end only
+│   ├── {sample}.fragments.tsv.gz # chrom, start, end, sample, count (10x-style, bgzip)
+│   └── {sample}.fragments.tsv.gz.tbi
 ├── peaks/
-│   ├── {sample_name}.final.narrowPeak # Final, blacklist-filtered peaks
-│   └── ... (other MACS3/SEACR files)
+│   ├── {sample}.macs3.narrowPeak # MACS3 peaks after the exclusion list (.broadPeak with -p broad)
+│   ├── {sample}.seacr.stringent.bed  # CUT&RUN / CUT&Tag
+│   └── {sample}_peaks.*, {sample}_summits.bed, ...  # raw MACS3 output
 ├── tracks/
-│   └── {sample_name}.RPGC.bw        # Normalized signal track for genome browsers
+│   └── {sample}.CPM.bw           # CPM-normalised fragment coverage, 10 bp bins
 ├── qc/
-│   ├── {sample_name}_summary_qc.csv # Key metrics in a machine-readable format
-│   └── ... (All raw QC files from Picard, etc.)
+│   ├── {sample}_summary_qc.tsv   # Key metrics: metric, value, flag (PASS / WARN / FAIL)
+│   ├── fastqc/, {sample}.fastp.*, {sample}.dup_metrics.txt, insert size, fingerprint
 ├── logs/
-│   └── ... (Log files for every step, crucial for debugging)
+│   ├── versions.tsv              # tool versions used
+│   └── ... (one log per step)
 └── multiqc/
-    └── {sample_name}_multiqc_report.html # Your primary quality control dashboard
+    └── {sample}_multiqc_report.html
 ```
+
+The fragments file holds one line per distinct fragment; `count` is the number of read pairs with exactly those ends (duplicates included). For `atac` and `cuttag` the ends are Tn5 cut sites (+4 / -5). It is enough to re-call peaks, compute FRiP or build count matrices without the BAM.
+
+### The QC summary (`qc/{sample}_summary_qc.tsv`)
+
+| Metric | Meaning | Flag (when set) |
+| :--- | :--- | :--- |
+| `reads_input`, `reads_after_trim` | reads before / after fastp | |
+| `bowtie2_overall_alignment_pct` | Bowtie2 alignment rate | PASS >= 80, WARN >= 50 |
+| `aligned_pairs` / `aligned_reads`, `pct_after_filter` | units aligned and kept (MAPQ, proper pairs, main chromosomes, no chrM) | |
+| `pct_mito_reads` | mitochondrial share of mapped reads (ATAC: often 5-50%) | |
+| `pct_duplication` | Picard duplicate rate | |
+| `reads_final_bam` | reads in `clean.bam` | |
+| `nrf`, `pbc1`, `pbc2` | library complexity (ENCODE) | atac/chip: NRF, PBC1 PASS >= 0.8, WARN >= 0.5; PBC2 PASS >= 3, WARN >= 1 |
+| `pct_nucleosome_free`, `pct_mononucleosome`, `nucleosome_signal` | fragments < 147 bp, 147-294 bp, and their ratio | |
+| `macs3_peaks_raw`, `macs3_peaks`, `seacr_peaks` | peak regions before / after the exclusion list | |
+| `frip_macs3`, `frip_seacr` | reads in peaks / reads in `clean.bam` | atac: PASS >= 0.2, WARN >= 0.1 |
+| `tss_enrichment` | cut sites at the TSS vs the +/-2 kb flanks (needs `--tss`) | atac on human: PASS >= 7, WARN >= 5 (ENCODE GRCh38) |
+| `median_insert_size` | Picard median fragment length | |
+| `fingerprint_auc`, `fingerprint_elbow_point` | deepTools fingerprint (chip, cutrun, cuttag) | |
+
+Flags are guidance from ENCODE standards, not verdicts: a FAIL means look closer.
 
 ---
 ## The Critical First Step: Your QC Dashboard
@@ -42,7 +69,7 @@ This interactive report is your lab notebook for the experiment's health. Here a
     *   For **ChIP-seq & ATAC-seq**, a high duplication rate (> 20-30%) can indicate a low-complexity library, where you sequenced the same few fragments over and over. This reduces the effective depth of your experiment.
     *   For **CUT&RUN & CUT&Tag**, a high duplication rate is **expected and normal**. These methods are highly efficient and often target the same region repeatedly, leading to what looks like high duplication.
 
-#### 3. Fragment Size Distribution (deepTools)
+#### 3. Fragment Size Distribution (Picard insert size)
 *   **What it is (Paired-End Only):** A plot showing the length of the DNA fragments that were sequenced.
 *   **What to look for in ATAC-seq:** A healthy ATAC-seq library will show a beautiful, periodic pattern with a large peak at < 100 bp (nucleosome-free regions) followed by smaller peaks at ~200 bp intervals (mono-, di-, and tri-nucleosomes). The absence of this pattern can indicate issues with the transposition reaction.
 
@@ -69,8 +96,8 @@ Once you are confident in your data's quality, you can explore the primary resul
 
 1.  **Load your reference genome** in IGV.
 2.  **Load your data files** from the Epi-Flow output:
-    *   `peaks/{sample_name}.final.narrowPeak`: Shows the locations of your called peaks.
-    *   `tracks/{sample_name}.RPGC.bw`: Shows the normalized signal density. This is the smoothest and most quantitative way to view your data.
+    *   `peaks/{sample_name}.macs3.narrowPeak`: Shows the locations of your called peaks.
+    *   `tracks/{sample_name}.CPM.bw`: Shows the normalized signal density. This is the smoothest and most quantitative way to view your data.
     *   `alignments/{sample_name}.clean.bam`: (Optional) Shows the raw read alignments. This is useful for troubleshooting and deep-dives into specific regions.
 
 ### 2. Let Your Data "Speak": Ask Critical Questions
@@ -89,6 +116,6 @@ This visual validation is your final and most important confirmation that the pi
 
 The files generated by Epi-Flow are the starting point for countless downstream analyses:
 
-*   **Motif Discovery:** Use your `.final.narrowPeak` file as input for tools like **MEME Suite** to discover DNA motifs enriched under your peaks.
+*   **Motif Discovery:** Use your `.macs3.narrowPeak` file as input for tools like **MEME Suite** to discover DNA motifs enriched under your peaks.
 *   **Functional Annotation:** Use tools like **HOMER** or **GREAT** to determine what genes are near your peaks and what biological pathways they are involved in.
 *   **Differential Analysis:** After running Epi-Flow on multiple samples (e.g., treatment vs. control), use your peak and BAM files in specialized packages like **DiffBind** or **DESeq2** to find statistically significant differences.

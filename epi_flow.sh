@@ -1,36 +1,34 @@
-#!/bin/bash
-set -euo pipefail
-trap 'log_error "Pipeline failed at line $LINENO"; exit 1' ERR
+#!/usr/bin/env bash
+# ==============================================================================
+# EPI-FLOW: unified chromatin pipeline for ATAC-seq, ChIP-seq, CUT&RUN, CUT&Tag
+# One sample per run. Tools and versions: environment.yml. Docs: docs/source.
+# ==============================================================================
+set -Eeuo pipefail
+readonly EPIFLOW_VERSION="1.1.0"
+trap 'log_error "Pipeline failed at line $LINENO (exit $?)"' ERR
 
 # ==============================================================================
 # VISUALIZATION & CONFIGURATION DEFAULTS
 # ==============================================================================
-if [[ -t 1 ]] && command -v tput &>/dev/null && [[ $(tput colors 2>/dev/null) -ge 8 ]]; then
-    readonly RED='\033[0;31m'
-    readonly GREEN='\033[0;32m'
-    readonly YELLOW='\033[1;33m'
-    readonly BLUE='\033[0;34m'
-    readonly CYAN='\033[0;36m'
-    readonly MAGENTA='\033[0;35m'
-    readonly NC='\033[0m'
+if [[ -t 1 ]] && command -v tput &>/dev/null && [[ $(tput colors 2>/dev/null || echo 0) -ge 8 ]]; then
+    readonly RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m'
+    readonly BLUE='\033[0;34m' CYAN='\033[0;36m' MAGENTA='\033[0;35m' NC='\033[0m'
 else
-    # No color support
-    readonly RED=''
-    readonly GREEN=''
-    readonly YELLOW=''
-    readonly BLUE=''
-    readonly CYAN=''
-    readonly MAGENTA=''
-    readonly NC=''
+    readonly RED='' GREEN='' YELLOW='' BLUE='' CYAN='' MAGENTA='' NC=''
 fi
 
 THREADS=8
 MEM_GB=""
 CLEAN_INTERMEDIATE=true
-ADAPTER_SEQ="CTGTCTCTTATACACATCT"
 EFFECTIVE_GENOME_SIZE=""
 PEAK_MODE="narrow"
 ASSAY_TYPE=""
+DUP_POLICY=""            # keep | remove; default depends on the assay
+MACS_QVALUE=0.05
+MIN_MAPQ=30
+EXTRA_ADAPTER=""
+TSS_BED=""
+TMP_PARENT=""
 
 PIPELINE_START_TIME=$(date +%s)
 
@@ -42,123 +40,96 @@ log_header() {
     echo -e "${BLUE}  $1${NC}"
     echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 }
+log_step()   { echo -e "${CYAN}[STEP $(date '+%H:%M:%S')] $1${NC}"; }
+log_status() { echo -e "${GREEN}[STATUS $(date '+%H:%M:%S')] $1${NC}"; }
+log_warn()   { echo -e "${YELLOW}[WARN $(date '+%H:%M:%S')] $1${NC}" >&2; }
+log_error()  { echo -e "${RED}[ERROR $(date '+%H:%M:%S')] $1${NC}" >&2; }
+log_metric() { echo -e "${MAGENTA}[METRIC] $1: $2${NC}"; }
+log_info()   { echo -e "${GREEN}[INFO] $1${NC}"; }
 
-log_step() {
-    echo -e "${CYAN}[STEP $(date '+%H:%M:%S')] $1${NC}"
-}
-
-log_status() {
-    echo -e "${GREEN}[STATUS $(date '+%H:%M:%S')] $1${NC}"
-}
-
-log_warn() {
-    echo -e "${YELLOW}[WARN $(date '+%H:%M:%S')] $1${NC}" >&2
-}
-
-log_error() {
-    echo -e "${RED}[ERROR $(date '+%H:%M:%S')] $1${NC}" >&2
-}
-
-log_metric() {
-    echo -e "${MAGENTA}[METRIC] $1: $2${NC}"
-}
-
+# log_qc NAME VALUE [FLAG]: one row of the per-sample summary (TSV: metric, value, flag)
 log_qc() {
-    echo "$1,$2" >> "${SUMMARY_QC}"
-}
-
-log_info() {
-    echo -e "${GREEN}[INFO] $1${NC}"
+    printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "${SUMMARY_QC}"
+    log_metric "$1" "$2${3:+ [$3]}"
 }
 
 log_elapsed() {
-    local end_time=$(date +%s)
-    local elapsed=$((end_time - PIPELINE_START_TIME))
-    local hours=$((elapsed / 3600))
-    local minutes=$(((elapsed % 3600) / 60))
-    local seconds=$((elapsed % 60))
-    log_info "Total elapsed time: ${hours}h ${minutes}m ${seconds}s"
+    local elapsed=$(( $(date +%s) - PIPELINE_START_TIME ))
+    log_info "Total elapsed time: $((elapsed / 3600))h $(((elapsed % 3600) / 60))m $((elapsed % 60))s"
 }
 
-fail() {
-    log_error "$1"
-    log_elapsed
-    exit 1
+fail() { log_error "$1"; log_elapsed; exit 1; }
+check_tool() { command -v "$1" &>/dev/null || fail "Required tool not found: $1"; }
+check_file() { [[ -f "$1" ]] || fail "Required file not found: $1"; }
+
+# flag VALUE PASS_MIN WARN_MIN -> PASS | WARN | FAIL (higher is better)
+flag() {
+    awk -v v="$1" -v p="$2" -v w="$3" 'BEGIN { if (v == "" || v !~ /^-?[0-9.eE+-]+$/) exit;
+        print (v + 0 >= p) ? "PASS" : (v + 0 >= w) ? "WARN" : "FAIL" }'
 }
 
-check_tool() {
-    if ! command -v "$1" &>/dev/null; then
-        fail "Required tool not found: $1"
+ratio() { awk -v a="$1" -v b="$2" -v d="${3:-4}" 'BEGIN { if (b > 0) printf "%.*f", d, a / b; else printf "NA" }'; }
+
+# Memory available to this run, in GB: Slurm allocation, then cgroup limit, then
+# available RAM. Never the whole node: a job on a large node must not size its
+# buffers to memory it was not given.
+detect_memory_gb() {
+    local mb=""
+    if [[ -n "${SLURM_MEM_PER_NODE:-}" ]]; then
+        mb=${SLURM_MEM_PER_NODE}
+    elif [[ -n "${SLURM_MEM_PER_CPU:-}" && -n "${SLURM_CPUS_PER_TASK:-}" ]]; then
+        mb=$(( SLURM_MEM_PER_CPU * SLURM_CPUS_PER_TASK ))
+    else
+        local cg lim=""
+        cg=$(awk -F: '$1=="0"{print $3; exit}' /proc/self/cgroup 2>/dev/null || true)
+        [[ -r /sys/fs/cgroup${cg}/memory.max ]] && lim=$(cat "/sys/fs/cgroup${cg}/memory.max")
+        if [[ "$lim" =~ ^[0-9]+$ ]]; then
+            mb=$(( lim / 1048576 ))
+        else
+            mb=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 16384)
+        fi
     fi
+    echo $(( mb / 1024 > 1 ? mb / 1024 : 1 ))
 }
-
-check_file() {
-    if [[ ! -f "$1" ]]; then
-        fail "Required file not found: $1"
-    fi
-}
-
-# --- UTILITY FUNCTIONS ---
-get_memory_limit_bytes() {
-    local mem=""
-    if [[ -f /proc/meminfo ]]; then
-        mem=$(awk '/MemTotal/ {print $2*1024}' /proc/meminfo)
-    fi
-    [[ -z "$mem" ]] && mem=$((32*1024*1024*1024))
-    echo "$mem"
-}
-
-format_reads() {
-    awk -v n="$1" 'BEGIN {
-        if (n >= 1000000000) printf "%.2fG", n/1000000000;
-        else if (n >= 1000000) printf "%.2fM", n/1000000;
-        else if (n >= 1000) printf "%.2fK", n/1000;
-        else print n
-    }'
-}
-
-format_percentage() {
-    awk "BEGIN {printf \"%.2f%%\", $1}"
-}
-
 
 usage() {
-    echo -e "${BLUE}═══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${BLUE}  EPI-FLOW: Unified Chromatin Analysis Pipeline${NC}"
-    echo -e "${BLUE}═══════════════════════════════════════════════════════════════${NC}"
-    echo ""
-    echo -e "${GREEN}Required Arguments:${NC}"
-    echo "  -a  Assay type [atac | cutrun | cuttag | chip]"
-    echo "  -1  R1 fastq.gz (comma-separated for multiple files)"
-    echo "  -n  Sample name"
-    echo "  -x  Bowtie2 index prefix"
-    echo "  -o  Output directory"
-    echo "  -g  Effective genome size (hs, mm, or integer)"
-    echo ""
-    echo -e "${GREEN}Optional Arguments:${NC}"
-    echo "  -2  R2 fastq.gz (comma-separated, required for ATAC/CUT&RUN/CUT&Tag)"
-    echo "  -p  Peak mode [narrow | broad] (default: narrow)"
-    echo "  -b  Blacklist BED file"
-    echo "  -t  Number of threads (default: 8)"
-    echo "  -m  Memory in GB (auto-detected if not specified)"
-    echo "  --keep-tmp  Keep intermediate files"
-    echo ""
-    echo -e "${GREEN}Example:${NC}"
-    echo "  $(basename "$0") -a atac -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz \\"
-    echo "     -n MySample -x /ref/hg38 -o ./output -g hs"
-    echo ""
+    cat <<EOF
+EPI-FLOW ${EPIFLOW_VERSION}: unified chromatin analysis pipeline (one sample per run)
+
+Required:
+  -a  Assay type [atac | cutrun | cuttag | chip]
+  -1  R1 FASTQ (.fastq or .fastq.gz; comma-separated for several files)
+  -n  Sample name
+  -x  Bowtie2 index prefix
+  -o  Output directory
+  -g  Effective genome size (hs, mm, or an integer)
+
+Optional:
+  -2  R2 FASTQ (comma-separated; required for atac, cutrun, cuttag)
+  -p  Peak mode [narrow | broad] (default: narrow; atac is always narrow)
+  -b  Exclusion list BED (comma-separated to combine several)
+  -t  Threads (default: 8)
+  -m  Memory in GB (default: Slurm allocation, cgroup limit or available RAM)
+  --tss FILE        TSS BED (chrom, start, end, name, score, strand) for TSS enrichment
+  --dups keep|remove  Duplicate reads (default: remove for atac/chip, keep for cutrun/cuttag)
+  --qvalue Q        MACS3 q-value cutoff (default: 0.05)
+  --min-mapq N      Minimum MAPQ (default: 30)
+  --adapter SEQ     Extra 3' adapter for fastp (default: auto-detect + Nextera/TruSeq)
+  --tmpdir DIR      Parent directory for intermediate files (default: \$TMPDIR, else <outdir>/tmp)
+  --keep-tmp        Keep intermediate files
+  --version         Print the version
+
+Example:
+  $(basename "$0") -a atac -1 S_R1.fastq.gz -2 S_R2.fastq.gz -n S -x /ref/GRCh38 \\
+     -o ./out -g hs -b GRCh38_exclude.bed --tss GRCh38_tss.bed
+EOF
     exit 1
 }
 
 # ==============================================================================
 # ARGUMENT PARSING
 # ==============================================================================
-R1_INPUT=""
-R2_INPUT=""
-SAMPLE=""
-BOWTIE2_INDEX=""
-BLACKLIST=""
-OUTDIR=""
+R1_INPUT=""; R2_INPUT=""; SAMPLE=""; BOWTIE2_INDEX=""; BLACKLIST=""; OUTDIR=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -173,7 +144,14 @@ while [[ $# -gt 0 ]]; do
         -b) BLACKLIST="$2"; shift 2 ;;
         -t) THREADS="$2"; shift 2 ;;
         -m) MEM_GB="$2"; shift 2 ;;
+        --tss) TSS_BED="$2"; shift 2 ;;
+        --dups) DUP_POLICY="$2"; shift 2 ;;
+        --qvalue) MACS_QVALUE="$2"; shift 2 ;;
+        --min-mapq) MIN_MAPQ="$2"; shift 2 ;;
+        --adapter) EXTRA_ADAPTER="$2"; shift 2 ;;
+        --tmpdir) TMP_PARENT="$2"; shift 2 ;;
         --keep-tmp) CLEAN_INTERMEDIATE=false; shift ;;
+        --version) echo "epi_flow ${EPIFLOW_VERSION}"; exit 0 ;;
         -h|--help) usage ;;
         *) log_error "Unknown option: $1"; usage ;;
     esac
@@ -182,830 +160,585 @@ done
 # ==============================================================================
 # VALIDATION & ENVIRONMENT SETUP
 # ==============================================================================
-log_header "VALIDATION & SETUP"
+log_header "EPI-FLOW ${EPIFLOW_VERSION}: VALIDATION & SETUP"
 
 if [[ -z "${R1_INPUT}" || -z "${SAMPLE}" || -z "${BOWTIE2_INDEX}" || -z "${OUTDIR}" || -z "${EFFECTIVE_GENOME_SIZE}" || -z "${ASSAY_TYPE}" ]]; then
     log_error "Missing required arguments"
     usage
 fi
-
-
-if [[ ! "$ASSAY_TYPE" =~ ^(atac|cutrun|cuttag|chip)$ ]]; then
-    fail "Invalid assay type: $ASSAY_TYPE. Valid options: atac, cutrun, cuttag, chip"
-fi
-
+[[ "$ASSAY_TYPE" =~ ^(atac|cutrun|cuttag|chip)$ ]] || fail "Invalid assay type: $ASSAY_TYPE (atac, cutrun, cuttag, chip)"
+[[ "$PEAK_MODE" =~ ^(narrow|broad)$ ]] || fail "Invalid peak mode: $PEAK_MODE (narrow, broad)"
+[[ "$SAMPLE" =~ ^[A-Za-z0-9._-]+$ ]] || fail "Sample name may contain only letters, digits, '.', '_' and '-': $SAMPLE"
 
 IS_PE=false
 [[ -n "${R2_INPUT}" ]] && IS_PE=true
-
-
-if [[ "$ASSAY_TYPE" =~ ^(atac|cutrun|cuttag)$ ]] && [[ "$IS_PE" == "false" ]]; then
+if [[ "$ASSAY_TYPE" =~ ^(atac|cutrun|cuttag)$ && "$IS_PE" == "false" ]]; then
     fail "Assay '$ASSAY_TYPE' requires paired-end reads (R2 not provided)"
 fi
-
-
-if [[ ! "$PEAK_MODE" =~ ^(narrow|broad)$ ]]; then
-    fail "Invalid peak mode: $PEAK_MODE. Valid options: narrow, broad"
+if [[ "$ASSAY_TYPE" == "atac" && "$PEAK_MODE" == "broad" ]]; then
+    log_warn "ATAC-seq peaks are called on Tn5 cut sites in narrow mode; ignoring -p broad"
+    PEAK_MODE=narrow
 fi
+if [[ -z "$DUP_POLICY" ]]; then
+    # CUT&RUN/Tag: MNase/Tn5 cut at the same sites, so identical fragments are
+    # expected and kept (Henikoff protocol, nf-core/cutandrun default).
+    if [[ "$ASSAY_TYPE" =~ ^(cutrun|cuttag)$ ]]; then DUP_POLICY=keep; else DUP_POLICY=remove; fi
+fi
+[[ "$DUP_POLICY" =~ ^(keep|remove)$ ]] || fail "Invalid --dups: $DUP_POLICY (keep, remove)"
+# Tn5 inserts 9 bp target duplications: cut sites are +4 / -5 from fragment ends
+TN5_SHIFT=false
+[[ "$ASSAY_TYPE" =~ ^(atac|cuttag)$ ]] && TN5_SHIFT=true
 
-log_info "Assay type: ${ASSAY_TYPE^^}"
-log_info "Read type: $([ "$IS_PE" == "true" ] && echo "Paired-End" || echo "Single-End")"
-log_info "Peak mode: ${PEAK_MODE}"
+log_info "Assay: ${ASSAY_TYPE^^} ($([[ "$IS_PE" == "true" ]] && echo paired-end || echo single-end))"
+log_info "Peak mode: ${PEAK_MODE}; duplicates: ${DUP_POLICY}; MAPQ >= ${MIN_MAPQ}"
 log_info "Sample: ${SAMPLE}"
 
-
 log_step "Checking dependencies"
-
-REQUIRED_TOOLS="fastqc cutadapt bowtie2 samtools picard bedtools macs3"
-
-if [[ "$ASSAY_TYPE" == "atac" ]]; then
-    REQUIRED_TOOLS="$REQUIRED_TOOLS alignmentSieve bamCoverage bamPEFragmentSize"
-fi
-
-if [[ "$ASSAY_TYPE" =~ ^(cutrun|cuttag)$ ]]; then
-    REQUIRED_TOOLS="$REQUIRED_TOOLS SEACR_1.3.sh"
-fi
-
-for tool in $REQUIRED_TOOLS; do
-    check_tool "$tool"
-    log_info "Found: $tool"
-done
-
+REQUIRED_TOOLS="fastqc fastp bowtie2 samtools bgzip tabix picard bedtools macs3 bamCoverage multiqc python3 gawk"
+[[ "$ASSAY_TYPE" =~ ^(chip|cutrun|cuttag)$ ]] && REQUIRED_TOOLS="$REQUIRED_TOOLS plotFingerprint"
+[[ "$ASSAY_TYPE" =~ ^(cutrun|cuttag)$ ]] && REQUIRED_TOOLS="$REQUIRED_TOOLS SEACR_1.3.sh"
+for tool in $REQUIRED_TOOLS; do check_tool "$tool"; done
+log_info "All tools found"
 
 log_step "Configuring resources"
-
 MAX_THREADS=$(nproc)
-[[ "${THREADS}" -gt "$((MAX_THREADS-1))" ]] && THREADS=$((MAX_THREADS-1))
+[[ "${THREADS}" -gt "${MAX_THREADS}" ]] && THREADS=${MAX_THREADS}
 [[ "${THREADS}" -lt 1 ]] && THREADS=1
-
-if [[ -n "${MEM_GB}" ]]; then
-    TOTAL_MEM=$((MEM_GB*1024*1024*1024))
-else
-    TOTAL_MEM=$(get_memory_limit_bytes)
-    MEM_GB=$((TOTAL_MEM / 1024 / 1024 / 1024))
-fi
-
-MEM_BYTES=$(( TOTAL_MEM * 80 / 100 / THREADS ))
-[[ "${MEM_BYTES}" -lt 536870912 ]] && MEM_BYTES=536870912
-
-JAVA_MAX=$(( TOTAL_MEM * 70 / 100 ))
-[[ "${JAVA_MAX}" -gt $((8*1024*1024*1024)) ]] && JAVA_MAX=$((8*1024*1024*1024))
-export _JAVA_OPTIONS="-Xmx${JAVA_MAX}"
-
-log_info "Threads: ${THREADS} / ${MAX_THREADS}"
-log_info "Memory: ${MEM_GB}GB total"
-log_info "Java heap: $((JAVA_MAX / 1024 / 1024 / 1024))GB"
-
+[[ -z "${MEM_GB}" ]] && MEM_GB=$(detect_memory_gb)
+# samtools sort: about half the memory across its threads, 256 MB to 4 GB each
+SORT_MEM_MB=$(( MEM_GB * 1024 / 2 / THREADS ))
+(( SORT_MEM_MB < 256 )) && SORT_MEM_MB=256
+(( SORT_MEM_MB > 4096 )) && SORT_MEM_MB=4096
+JAVA_GB=$(( MEM_GB / 2 ))
+(( JAVA_GB > 8 )) && JAVA_GB=8
+(( JAVA_GB < 1 )) && JAVA_GB=1
+log_info "Threads: ${THREADS} / ${MAX_THREADS}; memory: ${MEM_GB} GB (sort ${SORT_MEM_MB} MB/thread, Java ${JAVA_GB} GB)"
 
 log_step "Creating directory structure"
-
-
 LOGDIR="${OUTDIR}/logs"
 QCDIR="${OUTDIR}/qc"
 ALIGNDIR="${OUTDIR}/alignments"
+FRAGDIR="${OUTDIR}/fragments"
 PEAKDIR="${OUTDIR}/peaks"
 TRACKDIR="${OUTDIR}/tracks"
+mkdir -p "${LOGDIR}" "${QCDIR}" "${ALIGNDIR}" "${PEAKDIR}" "${TRACKDIR}"
+[[ "$IS_PE" == "true" ]] && mkdir -p "${FRAGDIR}"
 
-if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
-    WORKDIR="$(mktemp -d "${TMPDIR}/${SAMPLE}_XXXXXX")"
-    log_info "Using system temporary directory: ${TMPDIR}"
+TMP_PARENT=${TMP_PARENT:-${TMPDIR:-}}
+if [[ -n "${TMP_PARENT}" && -d "${TMP_PARENT}" && -w "${TMP_PARENT}" ]]; then
+    WORKDIR="$(mktemp -d "${TMP_PARENT}/epiflow_${SAMPLE}_XXXXXX")"
 else
     WORKDIR="${OUTDIR}/tmp"
     mkdir -p "${WORKDIR}"
-    log_info "Using local temporary directory"
 fi
-
-
-
-
-mkdir -p "${LOGDIR}" "${QCDIR}" "${ALIGNDIR}" "${PEAKDIR}" "${TRACKDIR}" "${WORKDIR}"
 export TMPDIR="${WORKDIR}"
+# Java tools (FastQC, Picard) write temp files under java.io.tmpdir; clusters
+# often point it at /tmp through _JAVA_OPTIONS, which overrides the command line
+export _JAVA_OPTIONS="-Djava.io.tmpdir=${WORKDIR}"
 
-SUMMARY_QC="${QCDIR}/${SAMPLE}_summary_qc.csv"
-echo "metric,value" > "$SUMMARY_QC"
-
+SUMMARY_QC="${QCDIR}/${SAMPLE}_summary_qc.tsv"
+printf 'metric\tvalue\tflag\n' > "$SUMMARY_QC"
 log_info "Output: ${OUTDIR}"
 log_info "Working: ${WORKDIR}"
-log_info "Logs: ${LOGDIR}"
-log_info "QC: ${QCDIR}"
-
 
 log_step "Validating input files"
-
 IFS=',' read -r -a R1_FILES <<< "${R1_INPUT}"
-for f in "${R1_FILES[@]}"; do
-    check_file "$f"
-    log_info "R1: $(basename "$f")"
-done
-
+for f in "${R1_FILES[@]}"; do check_file "$f"; done
+R2_FILES=()
 if [[ "$IS_PE" == "true" ]]; then
     IFS=',' read -r -a R2_FILES <<< "${R2_INPUT}"
     [[ "${#R1_FILES[@]}" -ne "${#R2_FILES[@]}" ]] && fail "R1/R2 file count mismatch"
-    for f in "${R2_FILES[@]}"; do
-        check_file "$f"
-        log_info "R2: $(basename "$f")"
+    for i in "${!R1_FILES[@]}"; do
+        check_file "${R2_FILES[$i]}"
+        [[ "$(readlink -f "${R1_FILES[$i]}")" == "$(readlink -f "${R2_FILES[$i]}")" ]] \
+            && fail "R1 and R2 are the same file: ${R1_FILES[$i]}"
     done
 fi
-
+log_info "Input files: ${#R1_FILES[@]} R1$([[ "$IS_PE" == "true" ]] && echo ", ${#R2_FILES[@]} R2")"
 
 if [[ ! -f "${BOWTIE2_INDEX}.1.bt2" && ! -f "${BOWTIE2_INDEX}.1.bt2l" ]]; then
     fail "Bowtie2 index not found: ${BOWTIE2_INDEX}"
 fi
-log_info "Bowtie2 index: ${BOWTIE2_INDEX}"
 
-
+EXCLUDE_BED=""
 if [[ -n "${BLACKLIST}" ]]; then
-    check_file "${BLACKLIST}"
-    log_info "Blacklist: ${BLACKLIST}"
+    IFS=',' read -r -a BL_FILES <<< "${BLACKLIST}"
+    for f in "${BL_FILES[@]}"; do check_file "$f"; done
+    EXCLUDE_BED="${WORKDIR}/exclude.bed"
+    for f in "${BL_FILES[@]}"; do
+        if [[ "$f" == *.gz ]]; then gzip -dc "$f"; else cat "$f"; fi
+    done | awk 'BEGIN{OFS="\t"} !/^(#|track|browser)/ && NF >= 3 {print $1, $2, $3}' \
+         | sort -k1,1 -k2,2n | bedtools merge > "${EXCLUDE_BED}"
+    log_info "Exclusion list: ${#BL_FILES[@]} file(s), $(wc -l < "${EXCLUDE_BED}") merged regions"
 fi
+if [[ -n "${TSS_BED}" ]]; then
+    check_file "${TSS_BED}"
+    log_info "TSS annotation: ${TSS_BED}"
+fi
+
+{
+    printf 'tool\tversion\n'
+    printf 'epi_flow\t%s\n' "${EPIFLOW_VERSION}"
+    printf 'fastqc\t%s\n' "$(fastqc --version 2>/dev/null | awk '{print $2}')"
+    printf 'fastp\t%s\n' "$(fastp --version 2>&1 | awk '{print $2}')"
+    printf 'bowtie2\t%s\n' "$(bowtie2 --version 2>/dev/null | awk 'NR==1{print $3}')"
+    printf 'samtools\t%s\n' "$(samtools --version | awk 'NR==1{print $2}')"
+    printf 'picard\t%s\n' "$(picard MarkDuplicates --version 2>&1 | awk -F: '/Version/{print $2; exit}')"
+    printf 'bedtools\t%s\n' "$(bedtools --version | awk '{print $2}')"
+    printf 'macs3\t%s\n' "$(macs3 --version 2>&1 | awk '{print $2}')"
+    printf 'deeptools\t%s\n' "$(bamCoverage --version 2>&1 | awk '{print $2}')"
+    printf 'multiqc\t%s\n' "$(multiqc --version 2>&1 | awk '{print $NF}')"
+} > "${LOGDIR}/versions.tsv" 2>/dev/null || log_warn "Could not record all tool versions"
 
 # ==============================================================================
 # PIPELINE STEP FUNCTIONS
 # ==============================================================================
 
-# --- Step 1: Quality Control (FastQC) & File Merging ---
+# --- Step 1: raw FastQC (in the background) and input merging ---
 step_prepare() {
-    log_header "STEP 1: PRE-QC AND MERGING"
-    
-    log_status "Running FastQC on input files"
+    log_header "STEP 1: RAW QC AND INPUT MERGING"
     local qc_inputs=("${R1_FILES[@]}")
     [[ "$IS_PE" == "true" ]] && qc_inputs+=("${R2_FILES[@]}")
-    
-    fastqc -t "${THREADS}" -o "${QCDIR}" "${qc_inputs[@]}" \
-        &>> "${LOGDIR}/fastqc.log" || fail "FastQC failed"
-    log_status "FastQC completed"
-    
-    log_status "Merging R1 files"
-    MERGED_R1="${WORKDIR}/${SAMPLE}_R1.fastq.gz"
-    cat "${R1_FILES[@]}" > "${MERGED_R1}" || fail "R1 merge failed"
-    log_status "R1 merged: $(basename "$MERGED_R1")"
-    
-    if [[ "$IS_PE" == "true" ]]; then
-        log_status "Merging R2 files"
-        MERGED_R2="${WORKDIR}/${SAMPLE}_R2.fastq.gz"
-        cat "${R2_FILES[@]}" > "${MERGED_R2}" || fail "R2 merge failed"
-        log_status "R2 merged: $(basename "$MERGED_R2")"
+    log_status "FastQC on ${#qc_inputs[@]} input file(s), running alongside trimming"
+    mkdir -p "${QCDIR}/fastqc"
+    fastqc --quiet -t 2 -o "${QCDIR}/fastqc" --dir "${WORKDIR}" "${qc_inputs[@]}" \
+        &>> "${LOGDIR}/fastqc.log" &
+    FASTQC_PID=$!
+
+    if (( ${#R1_FILES[@]} == 1 )); then
+        MERGED_R1=${R1_FILES[0]}
+        if [[ "$IS_PE" == "true" ]]; then MERGED_R2=${R2_FILES[0]}; fi
+    else
+        log_status "Concatenating ${#R1_FILES[@]} files per mate (one library)"
+        MERGED_R1="${WORKDIR}/${SAMPLE}_R1.fastq$([[ ${R1_FILES[0]} == *.gz ]] && echo .gz || true)"
+        cat "${R1_FILES[@]}" > "${MERGED_R1}"
+        if [[ "$IS_PE" == "true" ]]; then
+            MERGED_R2="${WORKDIR}/${SAMPLE}_R2.fastq$([[ ${R2_FILES[0]} == *.gz ]] && echo .gz || true)"
+            cat "${R2_FILES[@]}" > "${MERGED_R2}"
+        fi
     fi
 }
 
-# --- Step 2: Adapter Trimming (Cutadapt) ---
+# --- Step 2: adapter and quality trimming (fastp) ---
 step_trim() {
-    log_header "STEP 2: ADAPTER TRIMMING"
-    
-    TRIM_R1="${WORKDIR}/${SAMPLE}_R1.trim.fastq.gz"
-    
-    log_info "Adapter sequence: ${ADAPTER_SEQ}"
-    log_info "Quality cutoff: Q20, minimum length: 20bp"
-    
+    log_header "STEP 2: ADAPTER TRIMMING (fastp)"
+    # Nextera (ATAC, CUT&Tag, tagmented ChIP) and TruSeq (most ChIP, CUT&RUN) adapters;
+    # paired-end reads are also trimmed from the mate overlap, whatever the adapter
+    local adapters="${WORKDIR}/adapters.fa"
+    printf '>Nextera\nCTGTCTCTTATACACATCT\n>TruSeq\nAGATCGGAAGAGC\n' > "$adapters"
+    [[ -n "$EXTRA_ADAPTER" ]] && printf '>user\n%s\n' "$EXTRA_ADAPTER" >> "$adapters"
+    local fp_threads=$(( THREADS < 16 ? THREADS : 16 ))
+    local FP=(--thread "$fp_threads" --adapter_fasta "$adapters" --cut_tail --cut_tail_mean_quality 20
+              --length_required 20 --json "${QCDIR}/${SAMPLE}.fastp.json" --html "${QCDIR}/${SAMPLE}.fastp.html")
+    TRIM_R1="${WORKDIR}/${SAMPLE}_R1.trim.fastq"
     if [[ "$IS_PE" == "true" ]]; then
-        TRIM_R2="${WORKDIR}/${SAMPLE}_R2.trim.fastq.gz"
-        log_status "Running cutadapt (paired-end mode)"
-        cutadapt -a "${ADAPTER_SEQ}" -A "${ADAPTER_SEQ}" \
-            -q 20 -m 20 -j "${THREADS}" \
-            -o "${TRIM_R1}" -p "${TRIM_R2}" \
-            "${MERGED_R1}" "${MERGED_R2}" \
-            &> "${LOGDIR}/cutadapt.log" || fail "Cutadapt failed"
-        log_status "Trimmed: $(basename "$TRIM_R1"), $(basename "$TRIM_R2")"
+        TRIM_R2="${WORKDIR}/${SAMPLE}_R2.trim.fastq"
+        fastp "${FP[@]}" --detect_adapter_for_pe -i "${MERGED_R1}" -I "${MERGED_R2}" \
+            -o "${TRIM_R1}" -O "${TRIM_R2}" &> "${LOGDIR}/fastp.log" || fail "fastp failed"
     else
-        log_status "Running cutadapt (single-end mode)"
-        cutadapt -a "${ADAPTER_SEQ}" -q 20 -m 20 -j "${THREADS}" \
-            -o "${TRIM_R1}" "${MERGED_R1}" \
-            &> "${LOGDIR}/cutadapt.log" || fail "Cutadapt failed"
-        log_status "Trimmed: $(basename "$TRIM_R1")"
+        fastp "${FP[@]}" -i "${MERGED_R1}" -o "${TRIM_R1}" &> "${LOGDIR}/fastp.log" || fail "fastp failed"
     fi
-    
-    # Extract trimming stats
-    local reads_processed=$(grep "Total reads processed:" "${LOGDIR}/cutadapt.log" | awk '{print $NF}' | tr -d ',')
-    local reads_written=$(grep "Reads written" "${LOGDIR}/cutadapt.log" | awk '{print $NF}' | tr -d ',')
-    
-    if [[ -n "$reads_processed" && -n "$reads_written" ]]; then
-        log_qc "Reads_Input" "$reads_processed"
-        log_qc "Reads_After_Trim" "$reads_written"
-    fi
+    [[ "${MERGED_R1}" == "${WORKDIR}"/* ]] && rm -f "${MERGED_R1}" "${MERGED_R2:-}"
+
+    local before after
+    read -r before after < <(python3 - "${QCDIR}/${SAMPLE}.fastp.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))["summary"]
+print(s["before_filtering"]["total_reads"], s["after_filtering"]["total_reads"])
+PY
+)
+    log_qc reads_input "$before"
+    log_qc reads_after_trim "$after"
+    log_qc pct_reads_after_trim "$(awk -v a="$after" -v b="$before" 'BEGIN{printf "%.2f", b ? 100 * a / b : 0}')"
 }
 
-# --- Step 3: Alignment (Bowtie2) ---
+# --- Step 3: alignment (Bowtie2) with in-stream filtering ---
+# Bowtie2 writes the mates of a pair next to each other, so the filter keeps a
+# pair only when both mates pass: no orphan reads reach the BAM. The same pass
+# counts mitochondrial reads before they are removed.
 step_align() {
-    log_header "STEP 3: ALIGNMENT"
-    
-    SORTED_BAM="${WORKDIR}/${SAMPLE}.sorted.bam"
-    RAW_BAM="${WORKDIR}/${SAMPLE}.raw.bam"
-    # Configure alignment parameters based on assay
-    local BT2_ARGS=""
-    local assay_desc=""
-    
+    log_header "STEP 3: ALIGNMENT AND FILTERING"
+    local BT2_ARGS=(--end-to-end --very-sensitive --phred33)
     case "$ASSAY_TYPE" in
-        atac)
-            BT2_ARGS="--very-sensitive --local --no-mixed --no-discordant --phred33 -I 10 -X 2000"
-            assay_desc="ATAC-seq (max insert: 2kb for nucleosomes)"
-            ;;
-        cutrun|cuttag)
-            BT2_ARGS="--local --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700"
-            assay_desc="CUT&RUN/Tag (max insert: 700bp)"
-            ;;
-        chip)
-            BT2_ARGS="--local --sensitive --phred33"
-            [[ "$IS_PE" == "true" ]] && BT2_ARGS="$BT2_ARGS -I 10 -X 700"
-            assay_desc="ChIP-seq"
-            ;;
+        atac)          BT2_ARGS+=(--no-mixed --no-discordant -I 10 -X 2000) ;;
+        cutrun|cuttag) BT2_ARGS+=(--no-mixed --no-discordant --dovetail -I 10 -X 700) ;;
+        chip)          [[ "$IS_PE" == "true" ]] && BT2_ARGS+=(--no-mixed --no-discordant -I 10 -X 1000) ;;
     esac
+    log_info "Bowtie2: ${BT2_ARGS[*]}"
+    log_info "Filter: mapped, primary, not QC-fail, MAPQ >= ${MIN_MAPQ}$([[ "$IS_PE" == "true" ]] && echo ", proper pairs, both mates"), main chromosomes, no chrM"
 
-    log_info "Alignment mode: ${assay_desc}"
-    log_info "Parameters: ${BT2_ARGS}"
-    log_info "Reference: ${BOWTIE2_INDEX}"
-    
-    if [[ "$IS_PE" == "true" ]]; then
-        log_status "Aligning paired-end reads"
-        bowtie2 -x "${BOWTIE2_INDEX}" -1 "${TRIM_R1}" -2 "${TRIM_R2}" \
-            -p "${THREADS}" ${BT2_ARGS} \
-            --rg-id "${SAMPLE}" --rg "SM:${SAMPLE}" \
-            2>"${LOGDIR}/bowtie2.log" \
-        | samtools view -@ "${THREADS}" -bS - > "${RAW_BAM}" || fail "Alignment failed"
+    FILT_BAM="${WORKDIR}/${SAMPLE}.filt.bam"
+    local bt_in=(-U "${TRIM_R1}")
+    [[ "$IS_PE" == "true" ]] && bt_in=(-1 "${TRIM_R1}" -2 "${TRIM_R2}")
 
-    else
-        log_status "Aligning single-end reads"
-        bowtie2 -x "${BOWTIE2_INDEX}" -U "${TRIM_R1}" \
-            -p "${THREADS}" ${BT2_ARGS} \
-            --rg-id "${SAMPLE}" --rg "SM:${SAMPLE}" \
-            2>"${LOGDIR}/bowtie2.log" \
-        | samtools view -@ "${THREADS}" -bS - > "${RAW_BAM}" || fail "Alignment failed"
-
-    fi
-    log_status "Alignment completed: $(basename "$SORTED_BAM"), Starting sorting"
-    
-    samtools sort -@ "${THREADS}" -m "${MEM_BYTES}" -o "${SORTED_BAM}" "${RAW_BAM}" \
-        || fail "BAM sorting failed"
-    log_status "Sorted BAM created"
-    
-    log_status "Indexing sorted BAM"
-    samtools index -@ "${THREADS}" "${SORTED_BAM}" || fail "BAM indexing failed"
-    log_status "Index created"
-    
-    log_status "Generating alignment statistics"
-    samtools flagstat -@ "${THREADS}" "${SORTED_BAM}" > "${LOGDIR}/${SAMPLE}_raw_flagstat.txt"
-    samtools stats -@ "${THREADS}" "${SORTED_BAM}" > "${LOGDIR}/${SAMPLE}_raw_samstats.txt"
-    samtools idxstats -@ "${THREADS}" "${SORTED_BAM}" > "${LOGDIR}/${SAMPLE}_raw_idxstats.txt"
-    log_status "Statistics generated"
-    
-
-    local RAW_TOTAL_READS=0
-    local RAW_MAP_READS=0
-    
-    RAW_TOTAL_READS=$(awk '
-        # Match lines that begin with SN (allow tabs/spaces) and contain the tag
-        /^SN([[:space:]]|$)/ && /raw total sequences:/ {
-        # Find the first numeric span; match works in POSIX awk
-        if (match($0, /[0-9][0-9,]*/)) {
-            v = substr($0, RSTART, RLENGTH)
-            gsub(",", "", v)        # remove thousands separators
-            last = v                # keep last match if multiple lines exist
+    bowtie2 -x "${BOWTIE2_INDEX}" "${bt_in[@]}" -p "${THREADS}" "${BT2_ARGS[@]}" \
+        --rg-id "${SAMPLE}" --rg "SM:${SAMPLE}" --rg "LB:${SAMPLE}" --rg "PL:ILLUMINA" \
+        2> "${LOGDIR}/bowtie2.log" \
+    | tee >(samtools flagstat -@ 2 - > "${LOGDIR}/${SAMPLE}_raw_flagstat.txt") \
+    | gawk -v pe="$IS_PE" -v mq="${MIN_MAPQ}" -v stats="${WORKDIR}/filter_stats.tsv" '
+        BEGIN { OFS = "\t" }
+        function is_mito(c) { return c ~ /^(chr)?(M|MT|Mt|mt|Mito|mitochondrion)$/ }
+        # main chromosomes: drop unplaced/unlocalised/alt/decoy contigs, viral and spike-in sequences
+        function is_main(c) {
+            if (is_mito(c)) return 0
+            if (c ~ /(_|random|^chrUn|^Un|alt$|decoy|^chrEBV$|^EBV$|^HLA-|^GL[0-9]|^KI[0-9]|^JH[0-9]|^MU[0-9]|^NC_|^NW_|^NT_|^phiX|lambda)/) return 0
+            return 1
         }
+        function pass(f, c, m) {
+            if (and(f, 4) || and(f, 256) || and(f, 512) || and(f, 2048)) return 0
+            if (m < mq || !(c in main)) return 0
+            if (pe == "true" && (!and(f, 2) || and(f, 8))) return 0
+            return 1
+        }
+        /^@/ {
+            if ($1 == "@SQ") { sn = $2; sub(/^SN:/, "", sn); if (is_main(sn)) main[sn] = 1 }
+            print; next
+        }
+        {
+            f = $2 + 0
+            if (!and(f, 4) && !and(f, 256)) { mapped++; if (is_mito($3)) mito++ }
+            if (pe != "true") { units++; if (pass(f, $3, $5)) { kept++; print } ; next }
+            if (held != "" && $1 == hname) {
+                units++
+                if (pass(hf, hc, hm) && pass(f, $3, $5) && $7 == "=") { kept++; print held; print }
+                held = ""
+            } else {
+                if (held != "") units++     # unpaired record (should not happen with bowtie2)
+                held = $0; hname = $1; hf = f; hc = $3; hm = $5
+            }
         }
         END {
-        if (last == "" || last !~ /^[0-9]+$/) last = 0
-        print last
-        }
-    ' "${LOGDIR}/${SAMPLE}_raw_samstats.txt" 2>/dev/null || echo "0")
+            printf "units\t%d\nunits_kept\t%d\nmapped_primary_reads\t%d\nmito_reads\t%d\n", units, kept, mapped, mito > stats
+        }' \
+    | samtools sort -@ "${THREADS}" -m "${SORT_MEM_MB}M" -T "${WORKDIR}/sort_filt" -o "${FILT_BAM}" - \
+        || fail "Alignment or filtering failed"
+    rm -f "${TRIM_R1}" "${TRIM_R2:-}"
+    samtools index -@ "${THREADS}" "${FILT_BAM}"
 
-    RAW_MAP_READS=$(awk '/^SN.*reads mapped:/ {print $NF}' "${LOGDIR}/${SAMPLE}_raw_samstats.txt" 2>/dev/null || echo "0")
-    
-    # Ensure numeric values
-    RAW_TOTAL_READS=${RAW_TOTAL_READS:-0}
-    RAW_MAP_READS=${RAW_MAP_READS:-0}
-    
-    if [[ "$RAW_TOTAL_READS" -gt 0 ]] && [[ "$RAW_MAP_READS" -gt 0 ]]; then
-        local RAW_PCT_MAP=$(awk "BEGIN {printf \"%.2f\", ($RAW_MAP_READS/$RAW_TOTAL_READS)*100}")
-        log_metric "Total reads" "$(format_reads "$RAW_TOTAL_READS")"
-        log_metric "Mapped reads" "$(format_reads "$RAW_MAP_READS") (${RAW_PCT_MAP}%)"
-        log_qc "Total_Reads_Raw" "$RAW_TOTAL_READS"
-        log_qc "Mapped_Reads_Raw" "$RAW_MAP_READS"
-    else
-        log_warn "Unable to extract read counts from alignment statistics"
-    fi
+    local overall units kept mapped mito unit
+    overall=$(awk '/overall alignment rate/ {sub("%", "", $1); print $1}' "${LOGDIR}/bowtie2.log")
+    units=$(awk '$1=="units"{print $2}' "${WORKDIR}/filter_stats.tsv")
+    kept=$(awk '$1=="units_kept"{print $2}' "${WORKDIR}/filter_stats.tsv")
+    mapped=$(awk '$1=="mapped_primary_reads"{print $2}' "${WORKDIR}/filter_stats.tsv")
+    mito=$(awk '$1=="mito_reads"{print $2}' "${WORKDIR}/filter_stats.tsv")
+    unit=$([[ "$IS_PE" == "true" ]] && echo pairs || echo reads)
+    log_qc bowtie2_overall_alignment_pct "$overall" "$(flag "$overall" 80 50)"
+    log_qc "aligned_${unit}" "$units"
+    log_qc "${unit}_after_filter" "$kept"
+    log_qc pct_after_filter "$(awk -v a="$kept" -v b="$units" 'BEGIN{printf "%.2f", b ? 100 * a / b : 0}')"
+    log_qc pct_mito_reads "$(awk -v a="$mito" -v b="$mapped" 'BEGIN{printf "%.2f", b ? 100 * a / b : 0}')"
+    (( kept > 0 )) || fail "No ${unit} left after filtering"
 }
 
-# --- Step 4: Duplicate Marking (Picard) ---
-step_mark_dups() {
-    log_header "STEP 4: DUPLICATE MARKING"
-    
+# --- Step 4: duplicates (Picard), final BAM ---
+step_duplicates() {
+    log_header "STEP 4: DUPLICATES (policy: ${DUP_POLICY})"
     MARKED_BAM="${WORKDIR}/${SAMPLE}.marked.bam"
-    METRICS="${QCDIR}/${SAMPLE}.dup_metrics.txt"
-    
-    log_status "Running Picard MarkDuplicates"
-    if [[ "$ASSAY_TYPE" =~ ^(cutrun|cuttag)$ ]]; then
-        log_warn "High duplication expected for ${ASSAY_TYPE^^} (targeted assay)"
-    fi
-    
-    picard MarkDuplicates \
-        --INPUT "${SORTED_BAM}" \
-        --OUTPUT "${MARKED_BAM}" \
-        --METRICS_FILE "${METRICS}" \
-        --VALIDATION_STRINGENCY SILENT \
-        --ASSUME_SORT_ORDER coordinate \
-        --REMOVE_DUPLICATES false \
-        --READ_NAME_REGEX null \
+    picard -Xmx${JAVA_GB}g MarkDuplicates \
+        --INPUT "${FILT_BAM}" --OUTPUT "${MARKED_BAM}" \
+        --METRICS_FILE "${QCDIR}/${SAMPLE}.dup_metrics.txt" \
+        --ASSUME_SORT_ORDER coordinate --REMOVE_DUPLICATES false \
+        --READ_NAME_REGEX null --VALIDATION_STRINGENCY SILENT --TMP_DIR "${WORKDIR}" \
         &>> "${LOGDIR}/picard_dup.log" || fail "MarkDuplicates failed"
-    
-    log_status "Duplicates marked: $(basename "$MARKED_BAM")"
-    
-    log_status "Indexing marked BAM"
-    samtools index -@ "${THREADS}" "${MARKED_BAM}" || fail "BAM indexing failed"
-    log_status "Index created"
-    
-    
-    local dup_rate=$(awk -F'\t' 'BEGIN{col=0} $1=="LIBRARY"{for(i=1;i<=NF;i++) if($i=="PERCENT_DUPLICATION") col=i; next} /^#/ {next} col{print $col; exit}' "${METRICS}")
-    if [[ -n "$dup_rate" ]] && [[ "$dup_rate" != "PERCENT_DUPLICATION" ]]; then
-        local dup_pct=$(awk "BEGIN {printf \"%.2f%%\", $dup_rate * 100}")
-        log_metric "Duplication rate" "$dup_pct"
-        log_qc "Duplication_Rate" "$dup_rate"
-    else
-        log_warn "Unable to extract duplication rate from metrics"
-    fi
-}
+    rm -f "${FILT_BAM}" "${FILT_BAM}.bai"
+    samtools index -@ "${THREADS}" "${MARKED_BAM}"
 
-# --- Step 5: Library Complexity (NRF/PBC Stats) ---
-step_complexity() {
-    log_header "STEP 5: LIBRARY COMPLEXITY ANALYSIS"
-    
-    log_status "Computing NRF, PBC1, and PBC2 metrics"
-    
-    local NSORT_BAM="${WORKDIR}/${SAMPLE}.name_sorted.bam"
-    
-    log_status "Sorting BAM by read name"
-    samtools sort -n -@ "${THREADS}" -o "${NSORT_BAM}" "${MARKED_BAM}" \
-        || fail "Name sorting failed"
-    log_status "Name-sorted BAM created"
-    
-    log_status "Calculating complexity metrics"
-    bedtools bamtobed -bedpe -i "${NSORT_BAM}" 2>/dev/null \
-    | awk 'BEGIN{OFS="\t"}{print $1,$2,$4,$6,$9,$10}' \
-    | sort \
-    | uniq -c \
-    | awk '
-        {
-            c = $1
-            total_reads += c
-            distinct++
-            if (c == 1) n1++
-            else if (c == 2) n2++
-        }
-        END {
-            if (total_reads > 0 && distinct > 0) {
-            nrf  = distinct / total_reads
-            pbc1 = n1 / distinct
-            pbc2 = (n2 > 0) ? (n1 / n2) : 0
+    local dup_rate
+    dup_rate=$(awk -F'\t' '/^LIBRARY/ {for (i = 1; i <= NF; i++) if ($i == "PERCENT_DUPLICATION") c = i; next}
+                           c && NF > 1 {print $c; exit}' "${QCDIR}/${SAMPLE}.dup_metrics.txt")
+    log_qc pct_duplication "$(awk -v d="${dup_rate:-0}" 'BEGIN{printf "%.2f", 100 * d}')"
 
-            # ---- final output: exactly 3 lines ----
-            printf "NRF,%.6f\nPBC1,%.6f\nPBC2,%.6f\n", nrf, pbc1, pbc2
-
-            # ---- quality assessment (stderr only) ----
-            nrf_status  = (nrf  >= 0.9) ? "PASS" : "FAIL"
-            pbc1_status = (pbc1 >= 0.9) ? "PASS" : "FAIL"
-            pbc2_status = (pbc2 >= 3.0) ? "PASS" : "FAIL"
-
-            printf "[METRIC] NRF : %.4f [%s]\n", nrf,  nrf_status  > "/dev/stderr"
-            printf "[METRIC] PBC1: %.4f [%s]\n", pbc1, pbc1_status > "/dev/stderr"
-            printf "[METRIC] PBC2: %.4f [%s]\n", pbc2, pbc2_status > "/dev/stderr"
-            }
-            else {
-            print "NRF,0"
-            print "PBC1,0"
-            print "PBC2,0"
-            print "[ERROR] No reads for complexity calculation" > "/dev/stderr"
-            }
-        }
-        ' >> "${SUMMARY_QC}" \
-    || log_warn "Complexity calculation failed"
-
-
-    
-    log_status "Complexity analysis complete and Cleaning up name-sorted BAM"
-    rm -f "${NSORT_BAM}"
-}
-
-# --- Step 6: BAM Filtering (Remove Mito/Unmapped/LowQ) ---
-step_filter() {
-    log_header "STEP 6: FILTERING & QC"
-    
     CLEAN_BAM="${ALIGNDIR}/${SAMPLE}.clean.bam"
-    
-    log_status "Applying quality filters:"
-    log_info "Remove unmapped, secondary, QC-fail, and duplicate reads"
-    log_info "Minimum MAPQ: 30"
-    [[ "$IS_PE" == "true" ]] && log_info "Require proper pairs"
-    log_info "Keep only canonical chromosomes"
-    log_info "Remove mitochondrial reads"
-    
-    local SAM_FLAGS="-F 1804 -q 30"
-    [[ "$IS_PE" == "true" ]] && SAM_FLAGS="$SAM_FLAGS -f 2"
-
-    local canonical_pattern='(^(chr)?([1-9]|1[0-9]|2[0-2]|X|Y)$)|(^(chr)?(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX|XXI|XXII|2L|2R|3L|3R|4)$)'
-
-    samtools view -h -@ "${THREADS}" ${SAM_FLAGS} "${MARKED_BAM}" \
-    | awk -v pattern="${canonical_pattern}" '
-        BEGIN {
-            mito["chrM"]=1; mito["MT"]=1; mito["M"]=1;
-            exclude["_"]=1; exclude["chrUn"]=1; exclude["random"]=1; exclude["chrEBV"]=1;
-        }
-        /^@/ { print; next }
-        {
-            chrom = $3
-            if (chrom == "*") next
-            if (chrom in mito) next
-            for (k in exclude) if (index(chrom, k)>0) next
-            if (chrom ~ pattern) print
-        }
-    ' \
-    | samtools view -b -@ "${THREADS}" -o "${CLEAN_BAM}" \
-    || fail "Filtering failed"
-    
-    log_status "Filtered BAM created: $(basename "$CLEAN_BAM")"
-    
-    log_status "Indexing filtered BAM"
-    samtools index -@ "${THREADS}" "${CLEAN_BAM}" || fail "BAM indexing failed"
-    log_status "Index created"
-    
-    
-    local TOTAL_READS=$(samtools view -c -@ "${THREADS}" "${MARKED_BAM}")
-    local FILTERED_READS=$(samtools view -c -@ "${THREADS}" "${CLEAN_BAM}")
-    local REMOVED_READS=$((TOTAL_READS - FILTERED_READS))
-    
-    if [[ "$TOTAL_READS" -gt 0 ]]; then
-        local PCT_KEPT=$(awk "BEGIN {printf \"%.2f\", ($FILTERED_READS/$TOTAL_READS)*100}")
-        
-        local H_TOTAL=$(format_reads "$TOTAL_READS")
-        local H_KEPT=$(format_reads "$FILTERED_READS")
-        local H_REMOVED=$(format_reads "$REMOVED_READS")
-        
-        log_metric "Reads retained" "${H_KEPT} / ${H_TOTAL} (${PCT_KEPT}%)"
-        log_metric "Reads removed" "${H_REMOVED}"
-        
-        log_qc "Reads_After_Filter" "$FILTERED_READS"
-        log_qc "Percent_Retained" "$PCT_KEPT"
+    if [[ "$DUP_POLICY" == "remove" ]]; then
+        samtools view -@ "${THREADS}" -b -F 1024 -o "${CLEAN_BAM}" "${MARKED_BAM}"
     else
-        log_warn "No reads found in marked BAM for filtering statistics"
+        cp "${MARKED_BAM}" "${CLEAN_BAM}"
     fi
-    
-    log_status "Generating filtered BAM statistics"
+    samtools index -@ "${THREADS}" "${CLEAN_BAM}"
     samtools flagstat -@ "${THREADS}" "${CLEAN_BAM}" > "${LOGDIR}/${SAMPLE}_clean_flagstat.txt"
     samtools stats -@ "${THREADS}" "${CLEAN_BAM}" > "${LOGDIR}/${SAMPLE}_clean_samstats.txt"
-    samtools idxstats -@ "${THREADS}" "${CLEAN_BAM}" > "${LOGDIR}/${SAMPLE}_clean_idxstats.txt"
-    log_status "Statistics generated"
+    samtools idxstats "${CLEAN_BAM}" > "${LOGDIR}/${SAMPLE}_clean_idxstats.txt"
+    CLEAN_READS=$(samtools view -c -@ "${THREADS}" "${CLEAN_BAM}")
+    log_qc reads_final_bam "$CLEAN_READS"
+
+    # chromosomes that hold reads after filtering (main chromosomes only), for SEACR and TSS windows
+    awk -F'\t' '$3 > 0 {print $1 "\t" $2}' "${LOGDIR}/${SAMPLE}_clean_idxstats.txt" > "${WORKDIR}/chrom.sizes"
 }
 
-# --- Step 7: Peak Calling (MACS3) ---
+# --- Step 5: fragments (paired-end) and library complexity ---
+# One line per distinct fragment (chrom, start, end, sample, count), like the
+# 10x fragment format; count = number of read pairs including duplicates.
+# Tn5 assays (atac, cuttag) are shifted to the cut sites (+4 / -5).
+step_fragments_complexity() {
+    log_header "STEP 5: FRAGMENTS AND LIBRARY COMPLEXITY"
+    local stats="${WORKDIR}/complexity.tsv"
+    if [[ "$IS_PE" == "true" ]]; then
+        FRAGMENTS="${FRAGDIR}/${SAMPLE}.fragments.tsv.gz"
+        local s5=0 e3=0
+        [[ "$TN5_SHIFT" == "true" ]] && { s5=4; e3=5; }
+        # the leftmost mate (TLEN > 0) spans the fragment; reads are coordinate-sorted,
+        # so fragments arrive sorted by start and only the ends need ordering per start
+        samtools view -@ 2 -f 2 "${MARKED_BAM}" \
+        | gawk -v s5="$s5" -v e3="$e3" -v name="${SAMPLE}" -v stats="$stats" '
+            BEGIN { OFS = "\t" }
+            function flush(   n, i, k) {
+                n = asorti(cnt, ends, "@ind_num_asc")
+                for (i = 1; i <= n; i++) {
+                    k = cnt[ends[i]]; distinct++; total += k
+                    if (k == 1) m1++; else if (k == 2) m2++
+                    print chr, start, ends[i], name, k
+                }
+                delete cnt
+            }
+            $9 > 0 {
+                s = $4 - 1 + s5; e = $4 - 1 + $9 - e3
+                if (e <= s) next
+                if ($3 != chr || s != start) { flush(); chr = $3; start = s }
+                cnt[e]++
+            }
+            END { flush(); printf "total\t%d\ndistinct\t%d\nm1\t%d\nm2\t%d\n", total, distinct, m1, m2 > stats }' \
+        | bgzip -@ "${THREADS}" > "${FRAGMENTS}"
+        tabix -p bed "${FRAGMENTS}"
+        log_status "Fragments: $(basename "${FRAGMENTS}")"
+    else
+        # single-end: reads with the same 5' end and strand are one position
+        samtools view -@ 2 "${MARKED_BAM}" \
+        | gawk '{ s = (and($2, 16)) ? "-" : "+"; p = $4
+                 if (s == "-") { n = $6; L = 0
+                     while (match(n, /[0-9]+[MDN=X]/)) { L += substr(n, RSTART, RLENGTH - 1); n = substr(n, RSTART + RLENGTH) }
+                     p = $4 + L - 1 }
+                 print $3 "\t" p "\t" s }' \
+        | sort -S "$(( SORT_MEM_MB * 2 ))M" --parallel="${THREADS}" -T "${WORKDIR}" | uniq -c \
+        | awk -v stats="$stats" '{ total += $1; distinct++; if ($1 == 1) m1++; else if ($1 == 2) m2++ }
+            END { printf "total\t%d\ndistinct\t%d\nm1\t%d\nm2\t%d\n", total, distinct, m1, m2 > stats }'
+    fi
+
+    local total distinct m1 m2 nrf pbc1 pbc2
+    total=$(awk '$1=="total"{print $2}' "$stats");   distinct=$(awk '$1=="distinct"{print $2}' "$stats")
+    m1=$(awk '$1=="m1"{print $2}' "$stats");         m2=$(awk '$1=="m2"{print $2}' "$stats")
+    nrf=$(ratio "$distinct" "$total"); pbc1=$(ratio "$m1" "$distinct"); pbc2=$(ratio "$m1" "$m2" 2)
+    # ENCODE complexity tiers; not flagged for CUT&RUN/Tag, where duplicates are expected
+    if [[ "$DUP_POLICY" == "remove" ]]; then
+        log_qc nrf "$nrf" "$(flag "$nrf" 0.8 0.5)"
+        log_qc pbc1 "$pbc1" "$(flag "$pbc1" 0.8 0.5)"
+        log_qc pbc2 "$pbc2" "$(flag "$pbc2" 3 1)"
+    else
+        log_qc nrf "$nrf"; log_qc pbc1 "$pbc1"; log_qc pbc2 "$pbc2"
+    fi
+    rm -f "${MARKED_BAM}" "${MARKED_BAM}.bai"
+
+    if [[ "$IS_PE" == "true" ]]; then
+        # fragment-length classes (Signac): nucleosome-free < 147 bp, mono-nucleosome 147-294 bp
+        local nfr mono
+        read -r nfr mono < <(gzip -dc "${FRAGMENTS}" | awk '{L = $3 - $2; if (L < 147) a += $5; else if (L <= 294) b += $5}
+                                                          END {print a + 0, b + 0}')
+        log_qc fragments_distinct "$distinct"
+        log_qc pct_nucleosome_free "$(awk -v a="$nfr" -v t="$total" 'BEGIN{printf "%.2f", t ? 100 * a / t : 0}')"
+        log_qc pct_mononucleosome "$(awk -v a="$mono" -v t="$total" 'BEGIN{printf "%.2f", t ? 100 * a / t : 0}')"
+        log_qc nucleosome_signal "$(ratio "$mono" "$nfr" 3)"
+    fi
+}
+
+# Tn5/MNase cut sites (both fragment ends) as stranded BED, for ATAC peaks and TSS enrichment
+make_cutsites() {
+    CUTSITES="${WORKDIR}/${SAMPLE}.cutsites.bed"
+    [[ -s "$CUTSITES" ]] && return
+    gzip -dc "${FRAGMENTS}" | awk -v dedup="$DUP_POLICY" 'BEGIN { OFS = "\t" }
+        { n = (dedup == "remove") ? 1 : $5
+          for (i = 0; i < n; i++) { print $1, $2, $2 + 1, ".", 0, "+"; print $1, $3 - 1, $3, ".", 0, "-" } }' > "$CUTSITES"
+}
+
+# remove peaks that overlap the exclusion list
+exclude_peaks() {   # in out
+    if [[ -n "${EXCLUDE_BED}" ]]; then
+        bedtools intersect -v -a "$1" -b "${EXCLUDE_BED}" > "$2"
+    else
+        cp "$1" "$2"
+    fi
+}
+
+count_regions() { cut -f1-3 "$1" | sort -u | wc -l; }
+
+# --- Step 6: peak calling (MACS3) ---
 step_peaks_macs() {
-    log_header "STEP 7: PEAK CALLING (MACS3)"
-    
-    local MACS_FORMAT="BAM"
-    [[ "$IS_PE" == "true" ]] && MACS_FORMAT="BAMPE"
-    
-    log_info "Peak mode: ${PEAK_MODE}"
-    log_info "Format: ${MACS_FORMAT}"
-    log_info "Genome size: ${EFFECTIVE_GENOME_SIZE}"
-    
-    local MACS_ARGS="-g ${EFFECTIVE_GENOME_SIZE} -n ${SAMPLE} --outdir ${PEAKDIR} -q 0.05"
-    
-    if [[ "$ASSAY_TYPE" == "atac" ]]; then
-        MACS_ARGS="$MACS_ARGS --nomodel --shift -100 --extsize 200"
-        log_info "ATAC-seq mode: using --nomodel with shift/extsize adjustments"
-    fi
-    
-    if [[ "$PEAK_MODE" == "broad" ]]; then
-        MACS_ARGS="$MACS_ARGS --broad --broad-cutoff 0.1"
-        RAW_PEAKS="${PEAKDIR}/${SAMPLE}_peaks.broadPeak"
-        FINAL_PEAKS="${PEAKDIR}/${SAMPLE}.final.broadPeak"
-        log_info "Broad peak calling enabled (cutoff: 0.1)"
-    else
-        RAW_PEAKS="${PEAKDIR}/${SAMPLE}_peaks.narrowPeak"
-        FINAL_PEAKS="${PEAKDIR}/${SAMPLE}.final.narrowPeak"
-        log_info "Narrow peak calling (default)"
-    fi
-
-    log_status "Running MACS3 callpeak"
-    macs3 callpeak -t "${CLEAN_BAM}" -f "${MACS_FORMAT}" ${MACS_ARGS} \
-        &>> "${LOGDIR}/macs3.log" || fail "MACS3 peak calling failed"
-    log_status "Peak calling completed"
-    
-    local peak_count=$(wc -l < "${RAW_PEAKS}")
-    log_metric "Peaks called" "$peak_count"
-    
-    if [[ -n "${BLACKLIST}" && -f "${BLACKLIST}" ]]; then
-        log_status "Filtering blacklisted regions"
-        bedtools intersect -v -a "${RAW_PEAKS}" -b "${BLACKLIST}" > "${FINAL_PEAKS}" \
-            || fail "Blacklist filtering failed"
-        local filtered_peaks=$(wc -l < "${FINAL_PEAKS}")
-        local removed_peaks=$((peak_count - filtered_peaks))
-        log_status "Blacklist filter: removed ${removed_peaks} peaks"
-        log_metric "Final peaks" "$filtered_peaks"
-        log_qc "MACS3_Peaks_Final" "$filtered_peaks"
-    else
-        cp "${RAW_PEAKS}" "${FINAL_PEAKS}"
-        log_warn "No blacklist provided, using all peaks"
-        log_qc "MACS3_Peaks_Final" "$peak_count"
-    fi
-}
-
-# --- Specialized Peak Calling (SEACR) for CUT&RUN/Tag ---
-step_peaks_seacr() {
-    log_header "PEAK CALLING (SEACR)"
-    
-    
-    log_status "Converting BAM to BED fragments"
-    
-    samtools sort -n -@ "${THREADS}" -o "${WORKDIR}/${SAMPLE}.namesorted.bam" "${CLEAN_BAM}" \
-        2>> "${LOGDIR}/seacr.log" || fail "Name sorting failed"
-    
-    
-    bedtools bamtobed -bedpe -i "${WORKDIR}/${SAMPLE}.namesorted.bam" 2>&1 \
-    | grep -v "WARNING: Query.*is marked as paired" \
-    | awk '$1==$4 && $6-$2 < 1000 {print $0}' \
-    | cut -f 1,2,6 \
-    | sort -k1,1 -k2,2n -k3,3n > "${WORKDIR}/${SAMPLE}.fragments.bed" \
-        2>> "${LOGDIR}/seacr.log" || fail "Fragment generation failed"
-    
-    
-    rm -f "${WORKDIR}/${SAMPLE}.namesorted.bam"
-    log_status "Fragments generated"
-    
-    log_status "Extracting chromosome sizes"
-    samtools view -H "${CLEAN_BAM}" \
-    | grep "@SQ" \
-    | sed 's/@SQ\tSN:\|LN://g' > "${WORKDIR}/chrom.sizes" \
-        || fail "Chromosome size extraction failed"
-    log_status "Chromosome sizes extracted"
-    
-    log_status "Creating bedgraph coverage"
-    bedtools genomecov -bg -i "${WORKDIR}/${SAMPLE}.fragments.bed" \
-        -g "${WORKDIR}/chrom.sizes" > "${WORKDIR}/${SAMPLE}.bg" \
-        2>> "${LOGDIR}/seacr.log" || fail "Bedgraph generation failed"
-    log_status "Bedgraph created"
-    
-    log_status "Running SEACR (stringent mode, top 1% threshold)"
-    SEACR_1.3.sh "${WORKDIR}/${SAMPLE}.bg" 0.01 non stringent \
-        "${PEAKDIR}/${SAMPLE}_SEACR" \
-        &>> "${LOGDIR}/seacr.log" || log_warn "SEACR peak calling failed"
-    
-    if [[ -f "${PEAKDIR}/${SAMPLE}_SEACR.stringent.bed" ]]; then
-        local seacr_peaks=$(wc -l < "${PEAKDIR}/${SAMPLE}_SEACR.stringent.bed")
-        log_metric "SEACR peaks" "$seacr_peaks"
-        log_qc "SEACR_Peaks" "$seacr_peaks"
-        log_status "SEACR peak calling completed"
-    else
-        log_warn "SEACR did not produce output file"
-    fi
-}
-
-# --- FRiP Score Calculation (Fraction of Reads in Peaks) ---
-step_frip() {
-    local peak_file="$1"
-    local label="$2"
-    
-    log_step "Computing FRiP for ${label}"
-    
-    if [[ ! -s "${peak_file}" ]]; then
-        log_warn "Peak file empty or missing: ${peak_file}"
-        return
-    fi
-    
-    log_info "Peak file: $(basename "$peak_file")"
-    
-    local TOTAL_READS
-    if [[ "$IS_PE" == "true" ]]; then
-        TOTAL_READS=$(samtools view -c -f 66 "${CLEAN_BAM}")
-        log_info "Counting proper pairs"
-    else
-        TOTAL_READS=$(samtools view -c -F 4 "${CLEAN_BAM}")
-        log_info "Counting mapped reads"
-    fi
-    
-    log_status "Intersecting reads with peaks (minimum 20% overlap)"
-    local READS_IN_PEAKS
-    READS_IN_PEAKS=$(bedtools intersect -a "${CLEAN_BAM}" -b "${peak_file}" \
-        -bed -u -f 0.2 | wc -l) || fail "FRiP calculation failed"
-    
-    local FRIP=0
-    if [[ "$TOTAL_READS" -gt 0 ]]; then
-        FRIP=$(awk "BEGIN {printf \"%.4f\", $READS_IN_PEAKS/$TOTAL_READS}")
-        local FRIP_PCT=$(awk "BEGIN {printf \"%.2f%%\", ($READS_IN_PEAKS/$TOTAL_READS)*100}")
-        
-        log_metric "FRiP (${label})" "${FRIP} (${FRIP_PCT})"
-        log_qc "FRiP_${label}" "${FRIP}"
-        
-        
-        local quality="POOR"
-        if (( $(awk "BEGIN {print ($FRIP >= 0.3)}") )); then
-            quality="GOOD"
-        elif (( $(awk "BEGIN {print ($FRIP >= 0.2)}") )); then
-            quality="ACCEPTABLE"
+    log_header "STEP 6: PEAK CALLING (MACS3)"
+    local ext; ext=$([[ "$PEAK_MODE" == "broad" ]] && echo broadPeak || echo narrowPeak)
+    local MA=(-g "${EFFECTIVE_GENOME_SIZE}" -n "${SAMPLE}" --outdir "${PEAKDIR}" -q "${MACS_QVALUE}"
+              --keep-dup all --threads "${THREADS}")
+    [[ "$PEAK_MODE" == "broad" ]] && MA+=(--broad --broad-cutoff 0.1)
+    local input=() note=""
+    case "$ASSAY_TYPE" in
+        atac)
+            # ENCODE style: pile up Tn5 cut sites, each extended 75 bp both ways
+            make_cutsites
+            input=(-t "${CUTSITES}" -f BED --nomodel --shift -75 --extsize 150 --call-summits)
+            note="Tn5 cut sites (BED, shift -75, extsize 150)" ;;
+        cutrun|cuttag)
+            input=(-t "${CLEAN_BAM}" -f BAMPE); note="fragments (BAMPE)" ;;
+        chip)
+            if [[ "$IS_PE" == "true" ]]; then input=(-t "${CLEAN_BAM}" -f BAMPE); note="fragments (BAMPE)"
+            else input=(-t "${CLEAN_BAM}" -f BAM); note="reads (BAM, fragment-size model)"; fi ;;
+    esac
+    log_info "MACS3 on ${note}, q < ${MACS_QVALUE}, ${PEAK_MODE}"
+    if ! macs3 callpeak "${input[@]}" "${MA[@]}" &>> "${LOGDIR}/macs3.log"; then
+        if [[ "$ASSAY_TYPE" == "chip" && "$IS_PE" != "true" ]]; then
+            log_warn "MACS3 fragment-size model failed; retrying with --nomodel --extsize 200"
+            macs3 callpeak "${input[@]}" "${MA[@]}" --nomodel --extsize 200 &>> "${LOGDIR}/macs3.log" \
+                || fail "MACS3 peak calling failed"
+        else
+            fail "MACS3 peak calling failed"
         fi
-        log_info "FRiP quality: ${quality}"
-        
-    else
-        log_warn "No reads found for FRiP calculation"
     fi
+    MACS_PEAKS="${PEAKDIR}/${SAMPLE}.macs3.${ext}"
+    exclude_peaks "${PEAKDIR}/${SAMPLE}_peaks.${ext}" "${MACS_PEAKS}"
+    log_qc macs3_peaks_raw "$(count_regions "${PEAKDIR}/${SAMPLE}_peaks.${ext}")"
+    log_qc macs3_peaks "$(count_regions "${MACS_PEAKS}")"
 }
 
-# --- Insert Size Distribution (Picard) ---
+# --- Step 6b: SEACR for CUT&RUN/Tag (fragment bedGraph, top 1%, no control) ---
+step_peaks_seacr() {
+    log_header "STEP 6b: PEAK CALLING (SEACR)"
+    local bg="${WORKDIR}/${SAMPLE}.fragments.bedgraph"
+    gzip -dc "${FRAGMENTS}" | awk -v dedup="$DUP_POLICY" 'BEGIN { OFS = "\t" }
+        $3 - $2 < 1000 { n = (dedup == "remove") ? 1 : $5; for (i = 0; i < n; i++) print $1, $2, $3 }' \
+    | bedtools genomecov -bg -i stdin -g "${WORKDIR}/chrom.sizes" > "$bg"
+    SEACR_PEAKS=""
+    if SEACR_1.3.sh "$bg" 0.01 non stringent "${WORKDIR}/${SAMPLE}_seacr" &>> "${LOGDIR}/seacr.log" \
+        && [[ -f "${WORKDIR}/${SAMPLE}_seacr.stringent.bed" ]]; then
+        SEACR_PEAKS="${PEAKDIR}/${SAMPLE}.seacr.stringent.bed"
+        exclude_peaks "${WORKDIR}/${SAMPLE}_seacr.stringent.bed" "${SEACR_PEAKS}"
+        log_qc seacr_peaks "$(count_regions "${SEACR_PEAKS}")"
+    else
+        log_warn "SEACR produced no peaks (see logs/seacr.log)"
+    fi
+    rm -f "$bg"
+}
+
+# --- FRiP: reads in peaks / reads in the final BAM (same unit on both sides) ---
+step_frip() {   # peak_file label
+    local peaks="$1" label="$2"
+    [[ -s "$peaks" ]] || { log_warn "No peaks for FRiP (${label})"; log_qc "frip_${label}" 0; return; }
+    local inpk frip
+    inpk=$(samtools view -c -@ "${THREADS}" -M -L "$peaks" "${CLEAN_BAM}")
+    frip=$(ratio "$inpk" "$CLEAN_READS")
+    if [[ "$ASSAY_TYPE" == "atac" ]]; then log_qc "frip_${label}" "$frip" "$(flag "$frip" 0.2 0.1)"
+    else log_qc "frip_${label}" "$frip"; fi
+}
+
+# --- TSS enrichment from cut sites (ENCODE/ArchR style) ---
+# Aggregate cut sites within +/-2 kb of each TSS (strand-aware), smooth over
+# 51 bp, divide the peak by the mean depth of the outer 100 bp on each side.
+step_tss_enrichment() {
+    [[ -n "${TSS_BED}" && "$IS_PE" == "true" && "$ASSAY_TYPE" =~ ^(atac|cutrun|cuttag)$ ]] || return 0
+    log_step "TSS enrichment"
+    make_cutsites
+    local win="${WORKDIR}/tss_windows.bed"
+    awk 'BEGIN { OFS = "\t" } NR == FNR { ok[$1] = $2; next }
+         ($1 in ok) && $2 - 2000 >= 0 && $2 + 2001 <= ok[$1] { s = ($6 == "-") ? "-" : "+"; print $1, $2 - 2000, $2 + 2001, $2, 0, s }' \
+        "${WORKDIR}/chrom.sizes" "${TSS_BED}" | sort -u > "$win"
+    local tsse
+    tsse=$(bedtools intersect -a "${CUTSITES}" -b "$win" -wa -wb \
+        | awk '{ off = $2 - $10; if ($12 == "-") off = -off; prof[off + 2000]++ }
+            END { for (i = 0; i <= 4000; i++) v[i] = prof[i] + 0
+                  f = 0; for (i = 0; i < 100; i++) f += v[i] + v[4000 - i]; f /= 200
+                  best = 0
+                  for (i = 1750; i <= 2250; i++) { s = 0; for (j = -25; j <= 25; j++) s += v[i + j]; s /= 51; if (s > best) best = s }
+                  if (f > 0) printf "%.2f", best / f; else printf "NA" }')
+    local flg=""
+    # ENCODE GRCh38 cutoffs (>= 7 ideal, 5-7 acceptable); other genomes are not flagged
+    if [[ "$ASSAY_TYPE" == "atac" && ( "${EFFECTIVE_GENOME_SIZE}" == "hs" || "${EFFECTIVE_GENOME_SIZE}" =~ ^2[7-9][0-9]{8}$ ) ]]; then
+        flg=$(flag "$tsse" 7 5)
+    fi
+    log_qc tss_enrichment "$tsse" "$flg"
+}
+
+# --- Insert size (Picard) ---
 step_insert_size() {
-    if [[ "$IS_PE" != "true" ]]; then
-        log_status "Skipping insert size (single-end data)"
-        return
-    fi
-    
-    log_step "Computing insert size distribution"
-    
-    log_status "Running Picard CollectInsertSizeMetrics"
-    picard CollectInsertSizeMetrics \
-        -I "${CLEAN_BAM}" \
-        -O "${QCDIR}/${SAMPLE}_insert_size.txt" \
-        -H "${QCDIR}/${SAMPLE}_insert_size.pdf" \
-        -M 0.5 \
-        --VALIDATION_STRINGENCY SILENT \
-        &>> "${LOGDIR}/picard.log" || fail "Insert size calculation failed"
-    
-    log_status "Insert size metrics generated"
-    
-    
-    local median_insert=$(awk 'NR>7 && NF>0 && $1 ~ /^[0-9]+$/ {print $1; exit}' "${QCDIR}/${SAMPLE}_insert_size.txt")
-    if [[ -n "$median_insert" ]] && [[ "$median_insert" =~ ^[0-9]+$ ]]; then
-        log_metric "Median insert size" "${median_insert}bp"
-        log_qc "Median_Insert_Size" "$median_insert"
+    [[ "$IS_PE" == "true" ]] || return 0
+    log_step "Insert size distribution"
+    picard -Xmx${JAVA_GB}g CollectInsertSizeMetrics -I "${CLEAN_BAM}" \
+        -O "${QCDIR}/${SAMPLE}_insert_size.txt" -H "${QCDIR}/${SAMPLE}_insert_size.pdf" \
+        -M 0.5 --VALIDATION_STRINGENCY SILENT &>> "${LOGDIR}/picard.log" || fail "Insert size metrics failed"
+    local median
+    median=$(awk -F'\t' '/^MEDIAN_INSERT_SIZE/ {for (i = 1; i <= NF; i++) if ($i == "MEDIAN_INSERT_SIZE") c = i; getline; print $c; exit}' \
+        "${QCDIR}/${SAMPLE}_insert_size.txt")
+    log_qc median_insert_size "${median:-NA}"
+}
+
+# --- Signal enrichment (deepTools fingerprint) for ChIP, CUT&RUN, CUT&Tag ---
+step_fingerprint() {
+    [[ "$ASSAY_TYPE" =~ ^(chip|cutrun|cuttag)$ ]] || return 0
+    log_step "Fingerprint (signal enrichment)"
+    local fp=(-b "${CLEAN_BAM}" --labels "${SAMPLE}" --numberOfSamples 500000 --skipZeros -p "${THREADS}"
+              --plotFile "${QCDIR}/${SAMPLE}_fingerprint.png" --outRawCounts "${QCDIR}/${SAMPLE}_fingerprint.tab"
+              --outQualityMetrics "${QCDIR}/${SAMPLE}_fingerprint_metrics.txt")
+    [[ "$IS_PE" == "true" ]] && fp+=(--extendReads)
+    if plotFingerprint "${fp[@]}" &>> "${LOGDIR}/fingerprint.log"; then
+        local auc elbow
+        auc=$(awk -F'\t' 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "AUC") c = i; next} c {print $c; exit}' "${QCDIR}/${SAMPLE}_fingerprint_metrics.txt")
+        elbow=$(awk -F'\t' 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "Elbow Point") c = i; next} c {print $c; exit}' "${QCDIR}/${SAMPLE}_fingerprint_metrics.txt")
+        log_qc fingerprint_auc "$(awk -v v="$auc" 'BEGIN{printf "%.4f", v}')"
+        log_qc fingerprint_elbow_point "$(awk -v v="$elbow" 'BEGIN{printf "%.4f", v}')"
     else
-        log_warn "Unable to extract median insert size from metrics"
+        log_warn "plotFingerprint failed (see logs/fingerprint.log)"
     fi
 }
 
-# --- Step 8: Visualization Tracks (BigWig) & Tn5 Shift ---
-step_post_deeptools() {
-    log_header "STEP 8: SIGNAL TRACKS & DEEPTOOLS"
-    
-    VIZ_BAM="${CLEAN_BAM}"
-
-    if [[ "$ASSAY_TYPE" =~ ^(atac|cuttag)$ ]]; then
-        log_status "Applying Tn5 shift correction"
-        log_info "Increasing file descriptor limit for processing"
-        ulimit -n 65536
-        
-        SHIFTED_BAM="${WORKDIR}/${SAMPLE}.shifted.bam"
-        SHIFTED_SORT_BAM="${WORKDIR}/${SAMPLE}.shifted.sort.bam"
-        
-        log_status "Running alignmentSieve with ATACshift"
-        alignmentSieve --bam "${CLEAN_BAM}" --outFile "${SHIFTED_BAM}" \
-            --ATACshift -p "${THREADS}" \
-            &>> "${LOGDIR}/shift.log" || fail "Tn5 shift correction failed"
-        log_status "Tn5 shift applied"
-        
-        log_status "Sorting shifted BAM"
-        samtools sort -@ "${THREADS}" -o "${SHIFTED_SORT_BAM}" "${SHIFTED_BAM}" \
-            || fail "Shifted BAM sorting failed"
-        log_status "Shifted BAM sorted"
-        
-        log_status "Indexing shifted BAM"
-        samtools index -@ "${THREADS}" "${SHIFTED_SORT_BAM}" \
-            || fail "Shifted BAM indexing failed"
-        log_status "Shifted BAM indexed"
-        
-        VIZ_BAM="${SHIFTED_SORT_BAM}"
-    fi
-
-    
-    log_status "Creating RPGC-normalized BigWig"
-    bamCoverage --bam "${VIZ_BAM}" \
-        --outFileName "${TRACKDIR}/${SAMPLE}.RPGC.bw" \
-        --binSize 10 \
-        --normalizeUsing RPGC \
-        --effectiveGenomeSize "${EFFECTIVE_GENOME_SIZE}" \
-        -p "${THREADS}" \
-        &>> "${LOGDIR}/bamcoverage.log" || fail "RPGC BigWig generation failed"
-    log_status "RPGC track generated: ${SAMPLE}.RPGC.bw"
-    
-    log_status "Creating CPM-normalized BigWig"
-    bamCoverage --bam "${VIZ_BAM}" \
-        --outFileName "${TRACKDIR}/${SAMPLE}.CPM.bw" \
-        --binSize 10 \
-        --normalizeUsing CPM \
-        --effectiveGenomeSize "${EFFECTIVE_GENOME_SIZE}" \
-        -p "${THREADS}" \
-        &>> "${LOGDIR}/bamcoverage.log" || fail "CPM BigWig generation failed"
-    log_status "CPM track generated: ${SAMPLE}.CPM.bw"
-
-    if [[ "$IS_PE" == "true" ]]; then
-        log_status "Computing fragment size distribution"
-        bamPEFragmentSize \
-            -hist "${QCDIR}/${SAMPLE}_fragmentSize.png" \
-            -T "Fragment size: ${SAMPLE}" \
-            --maxFragmentLength 1000 \
-            -b "${CLEAN_BAM}" \
-            --samplesLabel "${SAMPLE}" \
-            --table "${QCDIR}/${SAMPLE}_fragmentSize.txt" \
-            -p "${THREADS}" \
-            &>> "${LOGDIR}/bamPEFragmentSize.log" || fail "Fragment size analysis failed"
-        log_status "Fragment size plot: ${SAMPLE}_fragmentSize.png"
-    fi
+# --- Step 7: signal track (CPM bigWig) ---
+step_tracks() {
+    log_header "STEP 7: SIGNAL TRACK"
+    local BC=(--bam "${CLEAN_BAM}" --outFileName "${TRACKDIR}/${SAMPLE}.CPM.bw" --binSize 10
+              --normalizeUsing CPM -p "${THREADS}")
+    if [[ "$IS_PE" == "true" ]]; then BC+=(--extendReads)          # fragment coverage
+    else BC+=(--extendReads 200); fi                                  # reads extended to ~ fragment size
+    [[ -n "${EXCLUDE_BED}" ]] && BC+=(--blackListFileName "${EXCLUDE_BED}")
+    bamCoverage "${BC[@]}" &>> "${LOGDIR}/bamcoverage.log" || fail "bigWig generation failed"
+    log_status "Track: ${SAMPLE}.CPM.bw"
 }
 
-# --- Final Reporting (MultiQC) ---
+# --- Final report (MultiQC) ---
 step_multiqc() {
-    log_header "GENERATING QC REPORT"
-    
-    if ! command -v multiqc &>/dev/null; then
-        log_warn "MultiQC not found, skipping consolidated report"
-        return
-    fi
-    
-    log_status "Running MultiQC on all QC outputs"
-    multiqc "${LOGDIR}" "${QCDIR}" -o "${OUTDIR}/multiqc" \
-        --filename "${SAMPLE}_multiqc_report" \
-        --force \
-        &>> "${LOGDIR}/multiqc.log" || log_warn "MultiQC failed"
-    
-    if [[ -f "${OUTDIR}/multiqc/${SAMPLE}_multiqc_report.html" ]]; then
-        log_info "MultiQC report: ${OUTDIR}/multiqc/${SAMPLE}_multiqc_report.html"
-    fi
+    log_header "QC REPORT"
+    wait "${FASTQC_PID}" || log_warn "FastQC failed (see logs/fastqc.log)"
+    multiqc "${LOGDIR}" "${QCDIR}" -o "${OUTDIR}/multiqc" --filename "${SAMPLE}_multiqc_report" \
+        --force --quiet --no-ansi &>> "${LOGDIR}/multiqc.log" || log_warn "MultiQC failed"
 }
 
-# --- Cleanup Temporary Files ---
 step_cleanup() {
     if [[ "$CLEAN_INTERMEDIATE" != "true" ]]; then
-        log_status "Keeping intermediate files (--keep-tmp specified)"
+        log_status "Keeping intermediate files in ${WORKDIR} (--keep-tmp)"
         return
     fi
-    
-    log_header "CLEANUP"
-    
-    log_status "Removing intermediate files"
-    local tmp_size=$(du -sh "${WORKDIR}" 2>/dev/null | cut -f1 || echo "unknown")
-    rm -rf "${WORKDIR}" || log_warn "Failed to remove working directory"
-    log_status "Freed ${tmp_size} of disk space"
+    rm -rf "${WORKDIR}" || log_warn "Failed to remove ${WORKDIR}"
 }
-
 
 # ==============================================================================
 # MAIN EXECUTION FLOW
 # ==============================================================================
-log_header "EPI-FLOW PIPELINE START"
-log_info "Sample: ${SAMPLE}"
-log_info "Assay: ${ASSAY_TYPE^^}"
-log_info "Mode: $([ "$IS_PE" == "true" ] && echo "Paired-End" || echo "Single-End")"
-echo
-
-
 step_prepare
 step_trim
 step_align
-step_mark_dups
-
-
-if [[ "$ASSAY_TYPE" == "atac" ]]; then
-    step_complexity
-fi
-
-step_filter
-
-
+step_duplicates
+step_fragments_complexity
 step_peaks_macs
-
-
-if [[ "$PEAK_MODE" == "broad" ]]; then
-    step_frip "${PEAKDIR}/${SAMPLE}.final.broadPeak" "MACS3_Broad"
-else
-    step_frip "${PEAKDIR}/${SAMPLE}.final.narrowPeak" "MACS3_Narrow"
-fi
-
-
+step_frip "${MACS_PEAKS}" macs3
 if [[ "$ASSAY_TYPE" =~ ^(cutrun|cuttag)$ ]]; then
     step_peaks_seacr
-    if [[ -f "${PEAKDIR}/${SAMPLE}_SEACR.stringent.bed" ]]; then
-        step_frip "${PEAKDIR}/${SAMPLE}_SEACR.stringent.bed" "SEACR"
-    fi
+    if [[ -n "${SEACR_PEAKS}" ]]; then step_frip "${SEACR_PEAKS}" seacr; fi
 fi
-
-
+step_tss_enrichment
 step_insert_size
-
-
-step_post_deeptools
-
-
+step_fingerprint
+step_tracks
 step_multiqc
-
-
 step_cleanup
 
-
-log_header "PIPELINE COMPLETE"
-log_info "Sample: ${SAMPLE}"
-log_info "Output directory: ${OUTDIR}"
-echo
-log_info "Key outputs:"
-log_info "Final BAM: ${ALIGNDIR}/${SAMPLE}.clean.bam"
+log_header "PIPELINE COMPLETE: ${SAMPLE}"
+log_info "Final BAM: ${CLEAN_BAM}"
+if [[ "$IS_PE" == "true" ]]; then log_info "Fragments: ${FRAGMENTS}"; fi
 log_info "Peaks: ${PEAKDIR}/"
-log_info "Tracks: ${TRACKDIR}/"
+log_info "Track: ${TRACKDIR}/${SAMPLE}.CPM.bw"
 log_info "QC summary: ${SUMMARY_QC}"
-log_info "MultiQC report: ${OUTDIR}/multiqc/"
+log_info "MultiQC: ${OUTDIR}/multiqc/${SAMPLE}_multiqc_report.html"
 log_elapsed
-
-echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-echo -e "${GREEN}  ✓ Epi-Flow pipeline completed successfully${NC}"
-echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo -e "${GREEN}  ✓ Epi-Flow ${EPIFLOW_VERSION} completed successfully${NC}"

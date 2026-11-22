@@ -14,11 +14,15 @@ Epi-Flow takes your raw FASTQ files and produces analysis-ready alignments, peak
 
 **White-Box Design:** Written in pure Bash for ultimate transparency. No complex wrappers or containers—you can read and understand every step of the analysis.
 
-**Comprehensive QC:** Integrates FastQC, Picard, deepTools, and more, culminating in a single, interactive MultiQC report to give you full confidence in your data.
+**Comprehensive QC:** FastQC, fastp, Picard and deepTools plus Epi-Flow's own metrics (library complexity, TSS enrichment, mitochondrial fraction, fragment-length classes, FRiP), in one TSV summary with ENCODE-based flags and a MultiQC report.
 
 **Portable & Reproducible:** Runs anywhere Bash is available. With strict error handling and detailed logging, your analyses are robust and entirely reproducible.
 
 ---
+
+## Outputs
+
+Per sample: filtered BAM, a 10x-style fragments file (paired-end), MACS3 (and SEACR) peaks after the exclusion list, a CPM bigWig, `qc/<sample>_summary_qc.tsv`, and a MultiQC report. See `CHANGELOG.md` for what changed in 1.1.
 
 ## Getting Started
 
@@ -30,6 +34,7 @@ A quick two-step guide to get up and running.
 git clone https://github.com/zqzneptune/epi-flow.git
 cd epi-flow
 chmod +x epi_flow.sh
+conda env create -f environment.yml   # pinned tool versions
 ```
 
 ### 2. Visit the Full Documentation
@@ -50,12 +55,19 @@ The pipeline is run from the command line. Here is a typical command for an ATAC
     -n MySample_ATAC_Rep1 \
     -1 path/to/MySample_R1.fastq.gz \
     -2 path/to/MySample_R2.fastq.gz \
-    -x /path/to/genomes/hg38 \
-    -g 2913022398 \
-    -b /path/to/genomes/hg38-blacklist.v2.bed \
+    -x /path/to/genomes/GRCh38 \
+    -g hs \
+    -b /path/to/genomes/hg38.Kundaje.GRCh38_unified_Excludable.bed.gz \
+    --tss /path/to/genomes/GRCh38.gencode44.tss.bed \
     -o ./results/MySample_ATAC_Rep1
 ```
 _For detailed parameter explanations and examples for other assays, please see the [**Usage**](https://zqzneptune.github.io/Epi-Flow/05_use_cases.html) section in our documentation._
+
+---
+
+## Testing
+
+`bash tests/smoke.sh` builds a small synthetic genome, simulates reads for every assay and checks the outputs (a few minutes, no downloads). Run it in the `epiflow` environment after changing the script or `environment.yml`.
 
 ---
 

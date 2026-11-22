@@ -9,9 +9,9 @@ Before installation, it's helpful to know what software the pipeline orchestrate
 | Tool | Purpose in Epi-Flow |
 | :--- | :--- |
 | **FastQC** | Gathers raw read quality metrics. |
-| **Cutadapt** | Trims adapter sequences and low-quality bases. |
+| **fastp** | Trims adapters (Nextera, TruSeq, and from the mate overlap) and low-quality 3' ends. |
 | **Bowtie2** | Performs fast and memory-efficient read alignment. |
-| **Samtools** | The toolkit for manipulating alignment (BAM) files. |
+| **Samtools / htslib** | Manipulate BAM files; `bgzip` and `tabix` index the fragments file. |
 | **Picard** | Marks PCR duplicates and collects alignment metrics. |
 | **Bedtools** | Handles genomic interval operations (e.g., blacklist filtering). |
 | **MACS3** | The primary peak caller for identifying signal enrichment. |
@@ -36,26 +36,7 @@ cd my_chromatin_analysis
 
 This is the most critical step. We provide an `environment.yml` file for a simple, one-command installation.
 
-1.  **Create a file named `environment.yml`** in your project directory and paste the following content into it:
-
-    ```yaml
-    # environment.yml for Epi-Flow
-    name: epiflow
-    channels:
-      - bioconda
-      - conda-forge
-    dependencies:
-      - fastqc
-      - cutadapt
-      - bowtie2
-      - samtools>=1.16
-      - picard
-      - bedtools
-      - macs3
-      - seacr
-      - deeptools
-      - multiqc
-    ```
+1.  **Use the `environment.yml` in the repository.** It pins every tool version that Epi-Flow is tested with (Bowtie2 2.5.4, samtools 1.21, MACS3 3.1.0, fastp 0.24.0, Picard 3.3.0, deepTools 3.5.6, SEACR 1.3, MultiQC 1.25.1, and others).
 
 2.  **Create the environment** from this file using Mamba or Conda. Mamba is significantly faster.
 
@@ -112,12 +93,12 @@ If you are on an HPC cluster and cannot use Conda, you can use the module system
     ```bash
     # Example module loading script for an HPC
     module load fastqc/0.11.9
-    module load cutadapt/4.1
+    module load fastp/0.24.0
     module load bowtie2/2.4.5
     module load samtools/1.16.1
     module load picard/2.27.5
     module load bedtools/2.30.0
-    module load macs3/3.0.0
+    module load macs3/3.1.0
     module load deeptools/3.5.1
     # ...and so on for all dependencies.
     ```

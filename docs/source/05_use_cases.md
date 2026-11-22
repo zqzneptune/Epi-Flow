@@ -17,7 +17,8 @@ This section translates common biological experiments into ready-to-use Epi-Flow
     -2 data/GM12878_Rep1_R2.fastq.gz \
     -x /path/to/genomes/hg38 \
     -g 2913022398 \
-    -b /path/to/genomes/hg38-blacklist.v2.bed \
+    -b /path/to/genomes/hg38.Kundaje.GRCh38_unified_Excludable.bed.gz \
+    --tss /path/to/genomes/GRCh38.gencode44.tss.bed \
     -t 16 \
     -o ./results/atac_seq
 ```
@@ -25,8 +26,9 @@ This section translates common biological experiments into ready-to-use Epi-Flow
 ### Parameter Breakdown:
 
 *   `-a atac`: This is the most important flag here. It tells Epi-Flow to activate the specialized ATAC-seq workflow, which includes:
-    1.  **Tn5 Shift Correction:** It will use `alignmentSieve` to adjust the read alignments to the center of the Tn5 transposon binding event, which is essential for high-resolution footprinting.
-    2.  **MACS3 in ATAC-seq Mode:** It passes the `--nomodel --shift -100 --extsize 200` parameters to `macs3`, which are the recommended settings for nucleosome-free peak calling.
+    1.  **Tn5 cut sites:** fragment ends are shifted +4/-5 bp to the Tn5 insertion sites, as in the 10x fragment format.
+    2.  **MACS3 on cut sites (ENCODE style):** each cut site is extended 75 bp both ways (`-f BED --nomodel --shift -75 --extsize 150 --keep-dup all --call-summits`).
+    3.  **ATAC QC:** TSS enrichment (with `--tss`), mitochondrial read fraction, nucleosome-free and mono-nucleosome fractions, NRF/PBC.
 *   `-n GM12878_ATAC_Rep1`: A clear and descriptive sample name.
 *   `-2 ...`: The Read 2 FASTQ file is provided, confirming this is a paired-end run.
 *   `-b ...`: We provide a blacklist file to filter out artifactual regions, which is a critical step for clean ATAC-seq results.
@@ -47,7 +49,7 @@ This section translates common biological experiments into ready-to-use Epi-Flow
     -2 data/L001_R2.fq.gz,data/L002_R2.fq.gz \
     -x /path/to/genomes/hg38 \
     -g 2913022398 \
-    -b /path/to/genomes/hg38-blacklist.v2.bed \
+    -b /path/to/genomes/hg38.Kundaje.GRCh38_unified_Excludable.bed.gz \
     -p narrow \
     -o ./results/chip_seq/ctcf
 ```
@@ -73,7 +75,7 @@ This section translates common biological experiments into ready-to-use Epi-Flow
     -1 data/mESC_H3K27me3_SE.fastq.gz \
     -x /path/to/genomes/mm10 \
     -g 2652783500 \
-    -b /path/to/genomes/mm10-blacklist.v2.bed \
+    -b /path/to/genomes/mm10.Boyle.mm10-Excludable.v2.bed.gz \
     -p broad \
     -o ./results/chip_seq/h3k27me3
 ```
@@ -99,13 +101,14 @@ This section translates common biological experiments into ready-to-use Epi-Flow
     -2 data/S2_H3K4me3_R2.fq.gz \
     -x /path/to/genomes/dm6 \
     -g 142573017 \
-    -b /path/to/genomes/dm6-blacklist.bed \
+    -b /path/to/genomes/dm6-blacklist.v2.bed \
     -o ./results/cutrun
 ```
 
 ### Parameter Breakdown:
 
 *   `-a cutrun`: This flag is essential. It informs Epi-Flow that this is CUT&RUN data, which has a very low background signal compared to ChIP-seq. This triggers a key special behavior:
-    1.  **SEACR Peak Calling:** In addition to a standard MACS3 run, the pipeline will automatically run **SEACR**, a peak caller specifically designed for the high signal-to-noise ratio of CUT&RUN data. The SEACR output (`{sample_name}_SEACR.stringent.bed`) is often the most reliable peak set for this type of data.
+    1.  **SEACR Peak Calling:** In addition to a standard MACS3 run, the pipeline will automatically run **SEACR**, a peak caller specifically designed for the high signal-to-noise ratio of CUT&RUN data. The SEACR output (`peaks/{sample_name}.seacr.stringent.bed`) is often the most reliable peak set for this type of data.
+*   **Duplicates are kept** (default for `cutrun`/`cuttag`; override with `--dups remove`), since MNase cuts repeatedly at the same sites.
 *   `-x /path/to/genomes/dm6` and `-g 142573017`: We use the correct reference files for the *Drosophila melanogaster* dm6 genome assembly.
 *   `-p narrow` (Implied): Even though we don't specify it, the default MACS3 mode is `narrow`, which is appropriate for a sharp mark like H3K4me3. SEACR does not use this parameter.

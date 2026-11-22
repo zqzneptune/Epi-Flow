@@ -1,16 +1,20 @@
 name: epiflow
+# Pinned tool versions for epi_flow.sh v1.1. Update together and rerun tests/smoke.sh.
 channels:
-  - bioconda
   - conda-forge
-  - defaults
+  - bioconda
 dependencies:
-  - fastqc
-  - cutadapt
-  - bowtie2
-  - samtools
-  - picard
-  - bedtools
-  - macs3
-  - deeptools
-  - multiqc
-  - seacr
+  - python=3.12
+  - fastqc=0.12.1
+  - fastp=0.24.0
+  - bowtie2=2.5.4
+  - samtools=1.21
+  - htslib=1.21
+  - picard=3.3.0
+  - bedtools=2.31.1
+  - macs3=3.1.0
+  - deeptools=3.5.6
+  - seacr=1.3
+  - multiqc=1.25.1
+  - pigz
+  - gawk
