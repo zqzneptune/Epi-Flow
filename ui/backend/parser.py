@@ -249,7 +249,7 @@ def parse_table(text: str) -> dict[str, Any]:
     delimiter = detect_delimiter(text)
     df = pd.read_csv(io.StringIO(text), sep=delimiter, dtype=str, keep_default_na=False)
     df.columns = [c.strip() for c in df.columns]
-    df = df.apply(lambda s: s.str.strip() if s.dtype == "object" else s)
+    df = df.apply(lambda s: s.str.strip())
     columns = list(df.columns)
     mapping = map_columns(columns)
     return {
@@ -329,7 +329,7 @@ def enrich_samples(
     delimiter = detect_delimiter(table_text)
     df = pd.read_csv(io.StringIO(table_text), sep=delimiter, dtype=str, keep_default_na=False)
     df.columns = [c.strip() for c in df.columns]
-    df = df.apply(lambda s: s.str.strip() if s.dtype == "object" else s)
+    df = df.apply(lambda s: s.str.strip())
 
     # Map columns to canonical names
     col_map: dict[str, str] = {}
