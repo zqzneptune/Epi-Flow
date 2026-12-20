@@ -3,6 +3,8 @@ Integration tests for the FastAPI backend — v2 API contracts.
 """
 
 import os
+from pathlib import Path
+
 import pytest
 tempfile_dir = None
 
@@ -13,12 +15,19 @@ os.environ["EPI_FLOW_DATA"] = _tmp_dir
 
 from fastapi.testclient import TestClient
 from ui.backend.main import app
-from ui.backend.database import init_db, engine, Base, SessionLocal, Reference
+from ui.backend.database import (
+    init_db, engine, Base, SessionLocal, Reference, get_reference_root,
+)
 
 
 @pytest.fixture(autouse=True)
-def setup_db():
-    """Reset DB for each test (init_db does drop_all + create_all + seed)."""
+def setup_db(tmp_path, monkeypatch):
+    """Reset DB for each test (init_db does drop_all + create_all + seed).
+
+    Reference files resolve under tmp_path, so no test in this module can read
+    or delete a real /data/reference index, even inside a live container.
+    """
+    monkeypatch.setenv("EPI_FLOW_DATA", str(tmp_path))
     init_db()
     yield
     Base.metadata.drop_all(bind=engine)
@@ -136,7 +145,20 @@ class TestReferenceEndpoints:
         assert refs["hg38"]["effective_genome_size"] == "2913022398"
         assert refs["hg38"]["display_name"] == "Human (hg38)"
 
-    def test_delete_reference_marks_missing(self):
+    def test_reference_root_follows_env(self, tmp_path, monkeypatch):
+        assert get_reference_root() == tmp_path / "reference"
+        # Path check only: nothing may touch the disk while the variable is unset
+        monkeypatch.delenv("EPI_FLOW_DATA")
+        assert get_reference_root() == Path("/data/reference")
+
+    def test_delete_reference_marks_missing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("EPI_FLOW_DATA", str(tmp_path))
+        hg38_dir = tmp_path / "reference" / "hg38"
+        mm10_dir = tmp_path / "reference" / "mm10"
+        for d in (hg38_dir, mm10_dir):
+            d.mkdir(parents=True)
+            (d / f"{d.name}.1.bt2").touch()
+
         r = client.get("/api/references")
         hg38 = next(ref for ref in r.json() if ref["genome_build"] == "hg38")
         r2 = client.delete(f"/api/references/{hg38['id']}")
@@ -145,6 +167,9 @@ class TestReferenceEndpoints:
         r3 = client.get("/api/references")
         hg38_after = next(ref for ref in r3.json() if ref["genome_build"] == "hg38")
         assert hg38_after["index_status"] == "missing"
+        # Only the requested index is removed, and only under EPI_FLOW_DATA
+        assert not hg38_dir.exists()
+        assert (mm10_dir / "mm10.1.bt2").exists()
 
 
 # ---------------------------------------------------------------------------

@@ -44,7 +44,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from .database import (
-    get_db, init_db,
+    get_db, init_db, get_reference_root,
     Job, Sample, Reference, Batch,
     SPECIES_TO_BUILD, EFFECTIVE_SIZES,
     SessionLocal,
@@ -403,7 +403,7 @@ async def get_sample_jobs(sample_id: int, db: Session = Depends(get_db)):
 async def list_references(db: Session = Depends(get_db)):
     refs = db.query(Reference).order_by(Reference.genome_build).all()
     results = []
-    base_ref_dir = Path("/data/reference")
+    base_ref_dir = get_reference_root()
     for r in refs:
         r_dict = r.to_dict()
         aux_files = []
@@ -438,7 +438,7 @@ def _run_build_reference(ref_id: int, fasta_source: str):
         if not ref:
             return
         gb = ref.genome_build
-        base_dir = Path("/data/reference") / gb
+        base_dir = get_reference_root() / gb
         base_dir.mkdir(parents=True, exist_ok=True)
         log_path = base_dir / "build.log"
 
@@ -523,7 +523,7 @@ async def build_reference(
             genome_build=gb,
             display_name=req.display_name or info.get("display_name", gb),
             scientific_name=req.scientific_name or info.get("scientific_name"),
-            index_path=f"/data/reference/{gb}/{gb}",
+            index_path=str(get_reference_root() / gb / gb),
             effective_genome_size=EFFECTIVE_SIZES.get(gb),
             index_status="building",
         )
@@ -571,7 +571,7 @@ async def upload_aux_file(
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
 
-    target_dir = Path("/data/reference") / genome_build
+    target_dir = get_reference_root() / genome_build
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / file.filename
 
@@ -623,7 +623,7 @@ async def delete_reference(ref_id: int, db: Session = Depends(get_db)):
     db.commit()
 
     # Remove from disk
-    target_dir = Path("/data/reference") / gb
+    target_dir = get_reference_root() / gb
     if target_dir.exists() and target_dir.is_dir():
         try:
             shutil.rmtree(target_dir)
@@ -637,7 +637,7 @@ async def delete_reference(ref_id: int, db: Session = Depends(get_db)):
 
 @app.get("/api/references/logs/{genome_build}")
 async def get_reference_build_logs(genome_build: str, tail: int = 100):
-    log_path = Path(f"/data/reference/{genome_build}/build.log")
+    log_path = get_reference_root() / genome_build / "build.log"
     if not log_path.exists():
         return {"lines": ["No build log found."]}
     try:

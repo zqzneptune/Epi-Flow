@@ -52,6 +52,16 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
+def get_reference_root() -> Path:
+    """Return the genome reference directory, <EPI_FLOW_DATA>/reference.
+
+    Falls back to /data (the Docker mount) only when EPI_FLOW_DATA is unset.
+    Read at call time, not import time, so that callers that delete files
+    always honor the current environment.
+    """
+    return Path(os.environ.get("EPI_FLOW_DATA", "/data")) / "reference"
+
+
 # ---------------------------------------------------------------------------
 # Built-in reference tables (ported from user's Python script)
 # ---------------------------------------------------------------------------
@@ -134,7 +144,7 @@ class Reference(Base):
     display_name    = Column(String(128), nullable=True)   # "Human (hg38)"
     scientific_name = Column(String(128), nullable=True)   # "Homo sapiens"
 
-    # Bowtie2 index path prefix inside /data/reference/<genome_build>/
+    # Bowtie2 index path prefix inside <EPI_FLOW_DATA>/reference/<genome_build>/
     index_path = Column(Text, nullable=False)
 
     # Effective genome size for MACS3
@@ -390,7 +400,7 @@ def _seed_references(db):
             genome_build=gb,
             display_name=info.get("display_name", gb),
             scientific_name=info.get("scientific_name"),
-            index_path=f"/data/reference/{gb}/{gb}",
+            index_path=str(get_reference_root() / gb / gb),
             effective_genome_size=EFFECTIVE_SIZES.get(gb),
             index_status=d["index_status"],
         )
